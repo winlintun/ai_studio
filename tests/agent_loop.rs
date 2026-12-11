@@ -367,3 +367,61 @@ fn trim_to_budget_preserves_system_and_summarizes_oldest_tool_outputs_first() {
         approximate_tokens(&trimmed)
     );
 }
+
+// ---- v0.5: AgentMode (Ask/Plan/Agent/Goal) & @file mentions ----------------
+
+#[tokio::test]
+async fn ask_mode_advertises_only_read_only_tools_and_blocks_mutations() {
+    use ai_studio_agent::agent::runner::AgentMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: "trying write".into(),
+            tool_calls: vec![tool_call(
+                "c1",
+                "write_file",
+                json!({"path": "hack.txt", "content": "nope"}),
+            )],
+        },
+        ChatResponse::text("understood, read-only mode"),
+    ]);
+    let mut agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+    agent.mode = AgentMode::Ask;
+
+    let outcome = agent
+        .run("m", &[Message::user("explain repo")])
+        .await
+        .expect("ask run completes");
+    assert_eq!(outcome.final_text, "understood, read-only mode");
+    assert!(
+        !dir.path().join("hack.txt").exists(),
+        "Ask mode must never write files"
+    );
+    assert!(
+        outcome.steps[0].result.contains("read-only"),
+        "step result: {}",
+        outcome.steps[0].result
+    );
+
+    let calls = agent.provider.calls.lock().unwrap();
+    let tool_names: Vec<&str> = calls[0].tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(tool_names.contains(&"read_file"));
+    assert!(tool_names.contains(&"list_dir"));
+    assert!(!tool_names.contains(&"write_file"));
+    assert!(!tool_names.contains(&"execute"));
+}
+
+#[tokio::test]
+async fn expand_file_mentions_injects_workspace_files_and_blocks_escapes() {
+    use ai_studio_agent::agent::runner::expand_file_mentions;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("hello.rs"), "fn main() {}\n").unwrap();
+    let exe = ToolExecutor::new(dir.path());
+
+    let expanded =
+        expand_file_mentions("Please review @hello.rs and @../../etc/passwd", &exe).await;
+    assert!(expanded.contains("fn main() {}"));
+    assert!(!expanded.contains("root:x:"));
+}

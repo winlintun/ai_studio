@@ -79,7 +79,9 @@ right now GGUF + HF exist as tested library code but have no UI.
 
 ## Parking lot (ideas, no commitment)
 
-- Sub-agent spawning (parallel explore tasks) à la Coder
-- Skills directory for the agent (read files under `.coder/plans`-like folder)
-- PR creation / git integration tools
-- Vision input (image attachments) once a vision-capable local model is configured
+- See `docs/PRDs/active/PRD-002-qoder-linux-roadmap.md` for the full Linux-only Qoder-inspired roadmap (**v0.5 → v0.9**):
+  - **v0.5 (Active):** Multi-task sidebar (`TaskStore`), `Ask`/`Plan`/`Agent`/`Goal` modes, `@file` mention injection, one-click context compaction
+  - **v0.6:** File viewer, Git review & commit panel, Task monitor, App snapshots
+  - **v0.7:** Repo Wiki, Knowledge cards/base, Persistent memory, Data import, Code security & Help modal
+  - **v0.8:** Linux `bwrap`/Docker sandbox execution environments, Authorization policy matrix, Automations & Forge workers
+  - **v0.9:** Local Browser / Linux Computer Use, Canvas / Sites / Presentations preview

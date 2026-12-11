@@ -8,7 +8,10 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::agent::history;
-use crate::agent::runner::{Agent, AgentEvent};
+use crate::agent::runner::{
+    approximate_tokens, expand_file_mentions, trim_to_budget, Agent, AgentEvent, AgentMode,
+};
+use crate::agent::tasks::TaskStore;
 use crate::agent::tools::ToolExecutor;
 use crate::config::{AppConfig, Backend};
 use crate::provider::gguf::{self, GgufLauncher};
@@ -138,9 +141,15 @@ pub struct AgentApp {
     models_loading: bool,
     models_rx: Option<tokio::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
 
-    // UI chrome state.
+    // UI chrome & v0.5 task/mode state.
     show_settings: bool,
+    show_tasks: bool,
     theme_applied: bool,
+    active_mode: AgentMode,
+    data_dir: PathBuf,
+    tasks_path: PathBuf,
+    task_store: TaskStore,
+    active_task_id: Option<String>,
 }
 
 impl AgentApp {
@@ -177,10 +186,13 @@ impl AgentApp {
                 ),
                 _ => (String::new(), String::new(), "8081".into(), String::new()),
             };
-        let hf_cache_dir = history_path
+        let data_dir = history_path
             .parent()
-            .map(|p| p.join("hf-cache"))
-            .unwrap_or_else(|| PathBuf::from("hf-cache"));
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let hf_cache_dir = data_dir.join("hf-cache");
+        let tasks_path = data_dir.join("tasks.json");
+        let task_store = TaskStore::load(&tasks_path).unwrap_or_default();
 
         // Restore history (Round 1 2.2 + Round 2 2.4/3.3 + Round 3 B-10/P-4):
         // tail read (no full-file parse), whole-run boundary, transcript
@@ -236,7 +248,13 @@ impl AgentApp {
             models_loading: false,
             models_rx: None,
             show_settings: false,
+            show_tasks: true,
             theme_applied: false,
+            active_mode: AgentMode::Agent,
+            data_dir,
+            tasks_path,
+            task_store,
+            active_task_id: None,
             cfg,
             cfg_path,
             history_path,
@@ -305,8 +323,21 @@ impl AgentApp {
         }
         let text = self.input.trim().to_string();
         self.input.clear();
+        // Auto-title an active untitled task from its first user prompt (v0.5).
+        if let Some(tid) = self.active_task_id.clone() {
+            if self
+                .task_store
+                .tasks
+                .iter()
+                .any(|t| t.id == tid && t.title == "Untitled task")
+            {
+                let short: String = text.chars().take(48).collect();
+                self.task_store.rename_task(&tid, short);
+                let _ = self.task_store.save(&self.tasks_path);
+            }
+        }
         self.chat.push(ChatLine::User(text.clone()));
-        self.transcript.push(Message::user(text));
+        self.transcript.push(Message::user(text.clone()));
         self.run_counter += 1;
 
         let (tx, rx) = tokio::sync::mpsc::channel(64);
@@ -321,12 +352,14 @@ impl AgentApp {
         executor.command_allowlist = self.cfg.command_allowlist.clone();
         executor.block_destructive = self.cfg.block_destructive;
         let model = self.cfg.model.clone();
-        let mut messages = vec![Message::system(SYSTEM_PROMPT)];
-        messages.extend(self.transcript.clone());
-        // App convention (Round 2 audit 2.1): the JUST-ADDED user message sits
-        // at the end of the input, so exclude it from `input_len` — the tail
-        // then persists `user + assistant + tool` lines of THIS turn.
-        let input_len = messages.len() - 1;
+        let active_mode = self.active_mode;
+        let system_prompt = format!("{SYSTEM_PROMPT}{}", active_mode.system_hint());
+        let mut prior_messages = vec![Message::system(system_prompt)];
+        // Exclude the just-pushed user message so we can expand @file mentions
+        // on it inside the async task without blocking the UI thread.
+        let prior_len = self.transcript.len().saturating_sub(1);
+        prior_messages.extend(self.transcript[..prior_len].iter().cloned());
+        let input_len = prior_messages.len();
         let max_steps = self.cfg.max_steps;
         let max_context_tokens = self.cfg.max_context_tokens;
         let run_id = self.run_counter;
@@ -334,10 +367,14 @@ impl AgentApp {
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
+            let expanded_user = expand_file_mentions(&text, &executor).await;
+            let mut messages = prior_messages;
+            messages.push(Message::user(expanded_user));
             let mut agent = Agent::new(provider, executor);
-            // Honor the configured step & context budgets (error.md 2.5, v0.4).
+            // Honor the configured step, context, and mode settings.
             agent.max_steps = max_steps;
             agent.max_context_tokens = max_context_tokens;
+            agent.mode = active_mode;
 
             // B-3/B-12/B-14: the runner gets an inner channel; this bridge
             // forwards live events, HOLDS `Finished` until after the history
@@ -439,8 +476,67 @@ impl AgentApp {
         self.transcript.clear();
         self.streaming_idx = None;
         self.chat = vec![ChatLine::Status(
-            "🆕 new chat started (history file preserved)".into(),
+            "New chat started (history file preserved)".into(),
         )];
+    }
+
+    fn create_new_task(&mut self) {
+        if self.busy {
+            return;
+        }
+        let entry = self
+            .task_store
+            .create_task("Untitled task", self.active_mode);
+        let _ = self.task_store.save(&self.tasks_path);
+        self.history_path = self.task_store.history_path_for(&self.data_dir, &entry.id);
+        self.active_task_id = Some(entry.id);
+        self.transcript.clear();
+        self.streaming_idx = None;
+        self.run_counter = 0;
+        self.chat = vec![ChatLine::Status(format!(
+            "Created task in {} mode",
+            self.active_mode.label()
+        ))];
+    }
+
+    fn switch_task(&mut self, task_id: &str) {
+        if self.busy {
+            return;
+        }
+        let Some(entry) = self
+            .task_store
+            .tasks
+            .iter()
+            .find(|t| t.id == task_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.active_mode = entry.mode;
+        self.active_task_id = Some(entry.id.clone());
+        self.history_path = self.task_store.history_path_for(&self.data_dir, &entry.id);
+        let mut stored = history::load_tail(&self.history_path, self.cfg.history_tail_lines.max(1))
+            .unwrap_or_default();
+        if let Some(first_user) = stored.iter().position(|m| m.role == "user") {
+            stored.drain(0..first_user);
+        }
+        self.chat = Self::history_chat_lines(&stored);
+        self.transcript = history::transcript_from_stored(&stored);
+        self.run_counter = history::max_run_id(&stored);
+        self.streaming_idx = None;
+    }
+
+    fn compact_context(&mut self) {
+        if self.busy || self.transcript.is_empty() {
+            return;
+        }
+        let before = approximate_tokens(&self.transcript);
+        let target = (before / 2).max(256);
+        self.transcript = trim_to_budget(&self.transcript, target);
+        let after = approximate_tokens(&self.transcript);
+        self.chat.push(ChatLine::Status(format!(
+            "Compacted context: ~{before} -> ~{after} est. tokens"
+        )));
     }
 
     fn drain_events(&mut self) {
@@ -937,6 +1033,25 @@ impl AgentApp {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
+            let tasks_btn = if self.show_tasks {
+                egui::Button::new(
+                    egui::RichText::new("Tasks")
+                        .size(12.5)
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(theme::ACCENT)
+            } else {
+                egui::Button::new(
+                    egui::RichText::new("Tasks")
+                        .size(12.5)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .fill(theme::BG_ELEVATED)
+            };
+            if ui.add(tasks_btn).clicked() {
+                self.show_tasks = !self.show_tasks;
+            }
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("ai-studio-agent")
                     .strong()
@@ -1030,6 +1145,21 @@ impl AgentApp {
                 {
                     self.new_chat();
                 }
+                if ui
+                    .add_enabled(
+                        !self.busy && !self.transcript.is_empty(),
+                        egui::Button::new(
+                            egui::RichText::new("Compact")
+                                .size(13.0)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_ELEVATED),
+                    )
+                    .on_hover_text("Compact live context to save tokens (v0.5 context-compaction)")
+                    .clicked()
+                {
+                    self.compact_context();
+                }
             });
         });
 
@@ -1056,6 +1186,91 @@ impl AgentApp {
             }
         }
         ui.add_space(2.0);
+    }
+
+    fn task_sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    egui::Button::new(
+                        egui::RichText::new("+ New task")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(theme::ACCENT)
+                    .min_size(egui::vec2(ui.available_width(), 30.0)),
+                )
+                .clicked()
+            {
+                self.create_new_task();
+            }
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Recent tasks")
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.separator();
+
+            let mut clicked_id: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    if self.task_store.tasks.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "No saved tasks yet. Click + New task to organize work.",
+                            )
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                        );
+                    }
+                    for task in self.task_store.tasks.iter().rev() {
+                        let is_active = self.active_task_id.as_deref() == Some(task.id.as_str());
+                        let bg = if is_active {
+                            theme::BG_USER
+                        } else {
+                            theme::BG_SURFACE
+                        };
+                        let border = if is_active {
+                            theme::BORDER_USER
+                        } else {
+                            theme::BORDER_SUBTLE
+                        };
+                        egui::Frame::new()
+                            .fill(bg)
+                            .stroke(egui::Stroke::new(1.0, border))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let resp = ui
+                                    .vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(task.title.as_str())
+                                                .size(12.5)
+                                                .color(theme::TEXT_PRIMARY),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(task.mode.label())
+                                                .size(11.0)
+                                                .color(theme::TEXT_MUTED),
+                                        );
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+                                if resp.clicked() && !self.busy {
+                                    clicked_id = Some(task.id.clone());
+                                }
+                            });
+                        ui.add_space(5.0);
+                    }
+                });
+            if let Some(id) = clicked_id {
+                self.switch_task(&id);
+            }
+        });
     }
 
     fn settings_drawer(&mut self, ui: &mut egui::Ui) {
@@ -1611,11 +1826,46 @@ impl AgentApp {
                     });
                 });
                 ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new("Enter to send · Shift+Enter for newline")
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for (mode, tip) in [
+                        (AgentMode::Ask, "Read-only Q&A (read_file, list_dir)"),
+                        (AgentMode::Plan, "Read-only planning before editing"),
+                        (AgentMode::Agent, "Autonomous coding with workspace tools"),
+                        (
+                            AgentMode::Goal,
+                            "Goal-driven: implement and verify with tests",
+                        ),
+                    ] {
+                        let active = self.active_mode == mode;
+                        let btn = if active {
+                            egui::Button::new(
+                                egui::RichText::new(mode.label())
+                                    .size(11.5)
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(theme::ACCENT)
+                        } else {
+                            egui::Button::new(
+                                egui::RichText::new(mode.label())
+                                    .size(11.5)
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .fill(theme::BG_ELEVATED)
+                        };
+                        if ui.add_enabled(!self.busy, btn).on_hover_text(tip).clicked() {
+                            self.active_mode = mode;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Enter to send · Shift+Enter newline · @path attaches file",
+                        )
                         .size(11.0)
                         .color(theme::TEXT_MUTED),
-                );
+                    );
+                });
             });
         });
         ui.add_space(6.0);
@@ -1657,6 +1907,19 @@ impl eframe::App for AgentApp {
         egui::Panel::top("top")
             .frame(bar_frame)
             .show(ui, |ui| self.top_bar(ui));
+
+        if self.show_tasks {
+            let left_frame = egui::Frame::new()
+                .fill(theme::BG_SURFACE)
+                .inner_margin(egui::Margin::same(12))
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
+            egui::Panel::left("tasks")
+                .resizable(true)
+                .default_size(220.0)
+                .size_range(180.0..=320.0)
+                .frame(left_frame)
+                .show(ui, |ui| self.task_sidebar(ui));
+        }
 
         if self.show_settings {
             let drawer_frame = egui::Frame::new()

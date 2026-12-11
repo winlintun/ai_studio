@@ -1,11 +1,60 @@
 //! Agent loop (代理迴圈) — model → tool calls → execute → results → model,
 //! until a final answer or the step limit.
 
+use serde::{Deserialize, Serialize};
+
 use crate::provider::{
     next_call_id, ChatRequest, LlmProvider, Message, ProviderError, StreamEvent, ToolCall,
 };
 
 use super::tools::{ToolError, ToolExecutor};
+
+/// Execution mode for the agent loop (v0.5 — Ask / Plan / Agent / Goal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMode {
+    /// Read-only exploration and Q&A (`read_file`, `list_dir` only).
+    Ask,
+    /// Plan-driven design mode (read-only tools + structured implementation plan).
+    Plan,
+    /// Autonomous coding mode (all workspace tools enabled).
+    #[default]
+    Agent,
+    /// Goal-driven mode (all tools + iterate and verify with tests before finishing).
+    Goal,
+}
+
+impl AgentMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentMode::Ask => "Ask",
+            AgentMode::Plan => "Plan",
+            AgentMode::Agent => "Agent",
+            AgentMode::Goal => "Goal",
+        }
+    }
+
+    /// True when mutating tools (`write_file`, `edit_file`, `execute`) are blocked.
+    pub fn is_read_only(self) -> bool {
+        matches!(self, AgentMode::Ask | AgentMode::Plan)
+    }
+
+    /// Extra system instruction appended for mode discipline.
+    pub fn system_hint(self) -> &'static str {
+        match self {
+            AgentMode::Ask => {
+                " Mode: ASK (read-only). Answer questions using read_file and list_dir only; do not modify files."
+            }
+            AgentMode::Plan => {
+                " Mode: PLAN (read-only). Inspect the workspace and output a concise, ordered implementation plan; do not modify files."
+            }
+            AgentMode::Agent => "",
+            AgentMode::Goal => {
+                " Mode: GOAL-DRIVEN. Plan, implement, run tests via execute, and iterate until all checks pass before giving a final summary."
+            }
+        }
+    }
+}
 
 /// One executed tool call, kept for UI inspection (步驟日誌).
 #[derive(Debug, Clone)]
@@ -71,6 +120,8 @@ pub struct Agent<P: LlmProvider> {
     pub json_tool_fallback: bool,
     /// Approximate token budget per model call (0 = unlimited, v0.4 item 7).
     pub max_context_tokens: usize,
+    /// Execution mode controlling read-only vs full tool access (v0.5).
+    pub mode: AgentMode,
 }
 
 impl<P: LlmProvider> Agent<P> {
@@ -81,6 +132,7 @@ impl<P: LlmProvider> Agent<P> {
             max_steps: 8,
             json_tool_fallback: true,
             max_context_tokens: 0,
+            mode: AgentMode::Agent,
         }
     }
 
@@ -130,7 +182,14 @@ impl<P: LlmProvider> Agent<P> {
         events: Option<&tokio::sync::mpsc::Sender<AgentEvent>>,
         stream_tokens: bool,
     ) -> Result<AgentOutcome, AgentError> {
-        let tools = ToolExecutor::specs();
+        let tools: Vec<_> = if self.mode.is_read_only() {
+            ToolExecutor::specs()
+                .into_iter()
+                .filter(|t| matches!(t.name.as_str(), "read_file" | "list_dir"))
+                .collect()
+        } else {
+            ToolExecutor::specs()
+        };
         let mut transcript = messages.to_vec();
         let mut steps: Vec<StepLog> = Vec::new();
 
@@ -207,10 +266,20 @@ impl<P: LlmProvider> Agent<P> {
                     },
                 )
                 .await;
-                let result = match self.executor.execute(&tc.name, &tc.arguments).await {
-                    Ok(out) => out,
-                    Err(ToolError::UnknownTool(t)) => format!("[tool error] unknown tool: {t}"),
-                    Err(e) => format!("[tool error] {e}"),
+                let result = if self.mode.is_read_only()
+                    && !matches!(tc.name.as_str(), "read_file" | "list_dir")
+                {
+                    format!(
+                        "[tool error] `{}` is disabled in {} (read-only) mode",
+                        tc.name,
+                        self.mode.label()
+                    )
+                } else {
+                    match self.executor.execute(&tc.name, &tc.arguments).await {
+                        Ok(out) => out,
+                        Err(ToolError::UnknownTool(t)) => format!("[tool error] unknown tool: {t}"),
+                        Err(e) => format!("[tool error] {e}"),
+                    }
                 };
                 steps.push(StepLog {
                     step,
@@ -358,4 +427,34 @@ pub fn trim_to_budget(messages: &[Message], max_tokens: usize) -> Vec<Message> {
         trimmed.drain(start_idx..start_idx + drop_count);
     }
     trimmed
+}
+
+/// Expand `@path/to/file` mentions in a user prompt by reading each referenced
+/// file through the sandboxed [`ToolExecutor`] (v0.5 — `conversation-input`).
+/// Escapes outside the workspace or missing files are safely ignored.
+pub async fn expand_file_mentions(input: &str, executor: &ToolExecutor) -> String {
+    let mut attached = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for token in input.split_whitespace() {
+        let Some(raw) = token.strip_prefix('@') else {
+            continue;
+        };
+        let path = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"' | '\''));
+        if path.is_empty() || !seen.insert(path.to_string()) {
+            continue;
+        }
+        let args = serde_json::json!({"path": path});
+        if let Ok(content) = executor.execute("read_file", &args).await {
+            attached.push(format!("\n\n--- @{path} ---\n{content}"));
+        }
+    }
+    if attached.is_empty() {
+        input.to_string()
+    } else {
+        let mut out = input.to_string();
+        for block in attached {
+            out.push_str(&block);
+        }
+        out
+    }
 }
