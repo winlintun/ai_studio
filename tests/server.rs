@@ -752,3 +752,88 @@ async fn invalid_tool_arguments_json_is_rejected() {
         .unwrap();
     assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn sse_first_chunk_arrives_before_provider_completes() {
+    use ai_studio_agent::provider::StreamEvent;
+    use tokio::sync::Notify;
+
+    struct GatedStreamMock {
+        gate: Arc<Notify>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for GatedStreamMock {
+        fn name(&self) -> &str {
+            "gated-stream-mock"
+        }
+
+        async fn chat(&self, _req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            Ok(ChatResponse {
+                content: "hello world".into(),
+                tool_calls: vec![],
+            })
+        }
+
+        async fn chat_stream(
+            &self,
+            _req: &ChatRequest,
+            tx: tokio::sync::mpsc::Sender<StreamEvent>,
+        ) -> Result<ChatResponse, ProviderError> {
+            let _ = tx.send(StreamEvent::Token("hello".into())).await;
+            // Hold the stream open until the test confirms the client received "hello".
+            self.gate.notified().await;
+            let _ = tx.send(StreamEvent::Token(" world".into())).await;
+            Ok(ChatResponse {
+                content: "hello world".into(),
+                tool_calls: vec![],
+            })
+        }
+    }
+
+    let gate = Arc::new(Notify::new());
+    let mock: Arc<dyn LlmProvider> = Arc::new(GatedStreamMock { gate: gate.clone() });
+    let app = router(mock, ServerConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut resp = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        reqwest::Client::new()
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .json(&json!({
+                "model": "m",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}],
+            }))
+            .send(),
+    )
+    .await
+    .expect("SSE response headers must arrive before provider finishes")
+    .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Must receive the first token BEFORE notifying the gate (proves true streaming, R5-A1).
+    let first = tokio::time::timeout(std::time::Duration::from_millis(500), resp.chunk())
+        .await
+        .expect("first SSE chunk must arrive before provider finishes")
+        .unwrap()
+        .expect("non-empty first chunk");
+    let first_str = String::from_utf8_lossy(&first);
+    assert!(
+        first_str.contains("hello"),
+        "expected first token in chunk, got: {first_str}"
+    );
+
+    gate.notify_one();
+
+    let mut rest = String::new();
+    while let Some(chunk) = resp.chunk().await.unwrap() {
+        rest.push_str(&String::from_utf8_lossy(&chunk));
+    }
+    assert!(rest.contains(" world"), "missing second token: {rest}");
+    assert!(rest.contains("[DONE]"), "missing [DONE] frame: {rest}");
+}

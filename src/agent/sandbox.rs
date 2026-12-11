@@ -87,17 +87,32 @@ pub fn build_exec_command(
             } else {
                 docker_image.trim()
             };
-            let mount = format!("{cwd_str}:/workspace:rw");
-            let args = vec![
+            // R5-S6: harden container with non-root user, no-new-privileges,
+            // memory cap, and `--mount` (safe when workspace path contains `:`).
+            let mount = format!("type=bind,source={cwd_str},target=/workspace");
+            let mut args = vec![
                 "run".into(),
                 "--rm".into(),
                 "--network=none".into(),
                 "--read-only".into(),
                 "--cap-drop=ALL".into(),
+                "--security-opt=no-new-privileges".into(),
+                "--memory=2g".into(),
                 "--pids-limit=64".into(),
                 "--tmpfs".into(),
                 "/tmp:rw,noexec,nosuid,size=64m".into(),
-                "-v".into(),
+            ];
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                let gid = unsafe { libc::getegid() };
+                args.push("--user".into());
+                args.push(format!("{uid}:{gid}"));
+                args.push("-e".into());
+                args.push("HOME=/tmp".into());
+            }
+            args.extend([
+                "--mount".into(),
                 mount,
                 "-w".into(),
                 "/workspace".into(),
@@ -105,7 +120,7 @@ pub fn build_exec_command(
                 "sh".into(),
                 "-c".into(),
                 command.into(),
-            ];
+            ]);
             ("docker".into(), args)
         }
     }
@@ -143,8 +158,9 @@ pub struct ToolPolicyMatrix {
     pub write_file: ToolDecision,
     pub edit_file: ToolDecision,
     pub execute: ToolDecision,
-    /// When true, blocks common network utilities (`curl`, `wget`, `nc`, `ssh`, `scp`, `rsync`)
-    /// inside `execute`.
+    /// Best-effort heuristic nudge: blocks common network utilities (`curl`, `wget`,
+    /// `nc`, `ssh`, `scp`, `rsync`) inside `execute`. For real network isolation, use
+    /// `ExecutionEnv::Bubblewrap` or `ExecutionEnv::Docker` (`--network=none`) (R5-S5).
     pub deny_network_commands: bool,
 }
 
@@ -178,14 +194,22 @@ impl ToolPolicyMatrix {
         if tool_name == "execute" && self.deny_network_commands {
             if let Some(cmd) = args.get("command").and_then(Value::as_str) {
                 let lower = cmd.to_lowercase();
-                let tokens: Vec<&str> = lower
+                let tokens: Vec<String> = lower
                     .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
+                    .map(|s| s.trim_matches(|c| c == '"' || c == '\''))
                     .filter(|s| !s.is_empty())
+                    .map(|s| {
+                        Path::new(s)
+                            .file_name()
+                            .and_then(|f| f.to_str())
+                            .unwrap_or(s)
+                            .to_string()
+                    })
                     .collect();
                 for net_bin in [
                     "curl", "wget", "nc", "ncat", "ssh", "scp", "rsync", "telnet",
                 ] {
-                    if tokens.contains(&net_bin) {
+                    if tokens.iter().any(|t| t == net_bin) {
                         return Err(format!(
                             "network command `{net_bin}` blocked by authorization policy"
                         ));

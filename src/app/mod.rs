@@ -498,15 +498,7 @@ impl AgentApp {
         self.busy = true;
 
         let provider = self.provider.clone();
-        let mut executor = ToolExecutor::new(self.cfg.workspace_root.clone());
-        executor.max_output_bytes = self.cfg.max_output_bytes.max(1024);
-        executor.command_timeout =
-            std::time::Duration::from_secs(self.cfg.command_timeout_secs.max(1));
-        executor.command_allowlist = self.cfg.command_allowlist.clone();
-        executor.block_destructive = self.cfg.block_destructive;
-        executor.execution_env = self.cfg.execution_env;
-        executor.docker_image = self.cfg.docker_image.clone();
-        executor.tool_policy = self.cfg.tool_policy.clone();
+        let (executor, live_pipeline) = self.build_executor_and_pipeline();
         let model = self.cfg.model.clone();
         let active_mode = self.active_mode;
         let system_prompt = format!("{SYSTEM_PROMPT}{}", active_mode.system_hint());
@@ -521,15 +513,6 @@ impl AgentApp {
         let run_id = self.run_counter;
         let history_path = self.history_path.clone();
         let workspace_root_for_mem = self.cfg.workspace_root.clone();
-        let mut live_pipeline = ToolPipeline::new(self.harness.events());
-        live_pipeline.add_middleware(Arc::new(PolicyMiddleware::new(
-            self.cfg.tool_policy.clone(),
-        )));
-        live_pipeline.add_middleware(Arc::new(SecretRedactionMiddleware));
-        live_pipeline.add_middleware(Arc::new(OutputCapMiddleware::new(
-            self.cfg.max_output_bytes.max(1024),
-        )));
-        let live_pipeline = Arc::new(live_pipeline);
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
@@ -1032,6 +1015,20 @@ impl AgentApp {
             .unwrap_or_default();
             let _ = tx.send(WorkspaceUiEvent::FilesLoaded(files)).await;
         });
+    }
+
+    /// Single factory for `ToolExecutor` + `ToolPipeline` shared by chat and Forge (R5-S3).
+    fn build_executor_and_pipeline(&self) -> (ToolExecutor, Arc<ToolPipeline>) {
+        let executor = ToolExecutor::from_config(&self.cfg);
+        let mut pipeline = ToolPipeline::new(self.harness.events());
+        pipeline.add_middleware(Arc::new(PolicyMiddleware::new(
+            self.cfg.tool_policy.clone(),
+        )));
+        pipeline.add_middleware(Arc::new(SecretRedactionMiddleware));
+        pipeline.add_middleware(Arc::new(OutputCapMiddleware::new(
+            self.cfg.max_output_bytes.max(1024),
+        )));
+        (executor, Arc::new(pipeline))
     }
 
     fn preview_workspace_file(&mut self, rel_path: String) {
@@ -2114,7 +2111,7 @@ impl AgentApp {
                     if !tasks.is_empty() {
                         self.forge_running = true;
                         let provider = self.provider.clone();
-                        let root = self.cfg.workspace_root.clone();
+                        let (executor, pipeline) = self.build_executor_and_pipeline();
                         let model = self.cfg.model.clone();
                         let mode = self.active_mode;
                         let max_steps = self.cfg.max_steps;
@@ -2123,7 +2120,15 @@ impl AgentApp {
                         self.workspace_rx = Some(rx);
                         self.rt.spawn(async move {
                             let res = run_forge_parallel(
-                                provider, root, model, mode, max_steps, max_ctx, tasks, 3,
+                                provider,
+                                executor,
+                                Some(pipeline),
+                                model,
+                                mode,
+                                max_steps,
+                                max_ctx,
+                                tasks,
+                                3,
                             )
                             .await;
                             let _ = tx.send(WorkspaceUiEvent::ForgeDone(res)).await;

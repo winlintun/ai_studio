@@ -73,7 +73,9 @@ pub struct GitReview {
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Result<String, String> {
+    // R5-P3: disable interactive credential prompts so git never hangs headless.
     let out = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(root)
         .args(args)
@@ -118,13 +120,14 @@ pub fn inspect_git(root: &Path, max_diff_bytes: usize) -> Result<GitReview, Stri
     })
 }
 
-/// Stage all changes and commit locally (NEVER pushes).
+/// Stage workspace changes (excluding `.ai-studio/` artifacts by default, R5-S4)
+/// and commit locally (NEVER pushes).
 pub fn git_commit_all(root: &Path, message: &str) -> Result<String, String> {
     let msg = message.trim();
     if msg.is_empty() {
         return Err("commit message cannot be empty".into());
     }
-    run_git(root, &["add", "-A"])?;
+    run_git(root, &["add", "-A", "--", ".", ":!.ai-studio"])?;
     run_git(root, &["commit", "-m", msg])
 }
 

@@ -61,6 +61,7 @@ pub fn is_command_destructive(command: &str) -> bool {
 }
 
 /// Executes agent tools inside a sandboxed workspace root.
+#[derive(Clone)]
 pub struct ToolExecutor {
     /// Workspace root — every path is resolved and contained here.
     pub root: PathBuf,
@@ -95,6 +96,20 @@ impl ToolExecutor {
             docker_image: "debian:bookworm-slim".into(),
             tool_policy: ToolPolicyMatrix::default(),
         }
+    }
+
+    /// Construct a [`ToolExecutor`] from an [`AppConfig`] so every execution path
+    /// (chat, Forge, automations) inherits identical sandbox and policy settings (R5-S3).
+    pub fn from_config(cfg: &crate::config::AppConfig) -> Self {
+        let mut exe = Self::new(cfg.workspace_root.clone());
+        exe.max_output_bytes = cfg.max_output_bytes.max(1024);
+        exe.command_timeout = std::time::Duration::from_secs(cfg.command_timeout_secs.max(1));
+        exe.command_allowlist = cfg.command_allowlist.clone();
+        exe.block_destructive = cfg.block_destructive;
+        exe.execution_env = cfg.execution_env;
+        exe.docker_image = cfg.docker_image.clone();
+        exe.tool_policy = cfg.tool_policy.clone();
+        exe
     }
 
     /// Enforce optional command allow-list and destructive-command gate (v0.4).

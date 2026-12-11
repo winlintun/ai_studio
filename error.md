@@ -564,3 +564,283 @@ The uncommitted v0.4 work seen at audit start landed mid-session. Its suite is g
 - **L-6 Missing SSE tool_call `index`** — ✅ FIXED. Falls back to array position instead of hardcoding `0` (`src/provider/openai.rs`).
 
 *End of Round 4 fix log — Antigravity.*
+
+---
+
+# Round 5 — v1.0 Re-check Audit (security / error / bug / performance / API / completeness)
+
+> Auditor: **Qoder Desktop Agent** · Date: **2026-12-11** · Baseline: `master` @ `4c86961`
+> (v0.5–v1.0 features: Harness Kernel, workspace `profile.toml`, safetensors, Canvas/Sites/Slides, automations & Forge).
+> Rounds 1–4 text above is untouched (append-only). Nothing below was written before this round.
+
+## 0. Gate results at this baseline (fresh runs, not inherited from Round 4)
+
+| Gate | Command | Result |
+|---|---|---|
+| Tests | `cargo test` | **152 passed, 0 failed** (17 integration files + lib) |
+| Lints | `cargo clippy --all-targets` | **0 warnings** |
+| Format | `cargo fmt --check` | **clean** |
+| Version identity | `Cargo.toml:3` | **mismatch**: `version = "0.4.0"` while README / PRD-002 / AGENTS.md describe **v1.0** |
+
+So the tree is green on the three mechanical gates. Everything below is about *what the green suite does not cover*, mostly introduced by v0.5–v1.0 features.
+
+## 1. Round 4 fix-log verification (Antigravity claims vs. code at `4c86961`)
+
+| ID | Claim | Status at baseline | Evidence |
+|---|---|---|---|
+| N-1 | `content: null` accepted | FIXED | `src/server/mod.rs` `content_to_string` maps `Null` → `""` |
+| N-2 | multibyte-safe `load_tail` | FIXED | `src/agent/history.rs` raw-byte window + lossy decode |
+| N-3 | Ollama params under `options` | FIXED | `src/provider/ollama.rs:122-128` |
+| N-4 | cancel kills process group | FIXED | `src/agent/tools.rs` `GroupGuard` drop → `killpg` |
+| N-5 | shutdown lock ≤2 s | FIXED | `src/app/mod.rs:1142` `timeout(2s, launcher.lock())` |
+| N-6 | `wait_until_ready` detects child exit | FIXED | `src/provider/gguf.rs:148-158` `try_wait` → `ChildExited` |
+| N-7 | `edit_file` input cap | FIXED | `src/agent/tools.rs` `max_input_bytes` |
+| N-8 | unique temp + mode preservation | FIXED | `src/agent/tools.rs` `<pid>.<seq>.tmp`, `create_new` |
+| **N-9** | **true SSE streaming** | **NOT FIXED (acknowledged)** | `src/server/mod.rs:407-527` still collects all deltas into `Vec<String>` and returns one buffered body |
+| S-10 | redaction families | FIXED | `src/agent/history.rs:381-419` (Basic, hf_, ghp_, xoxb-, AKIA) |
+| S-11 | HF cache collision / 0-byte trust | FIXED | `src/provider/hf.rs` percent-encoded repo dir, size > 0 required |
+| D-1…D-3, P-8…P-10, L-3…L-6 | — | FIXED | verified in code (see Round 4 list) |
+
+Only **N-9 remains open** and it is now a *documentation mismatch*: `README.md:18` advertises “SSE streaming” for server mode while the implementation buffers the full completion first (see R5-A1).
+
+## 2. New findings — security
+
+### R5-S1 — `.ai-studio/` is treated as trusted inside an untrusted workspace (symlink + prompt-injection/exfiltration) — **HIGH**
+- **Where:** `src/agent/knowledge.rs:272-278` (`load_project_memory`, `std::fs::read_to_string` follows symlinks), `:253-269` (`append_project_memory` — `OpenOptions::append`, `create_dir_all` follow symlinked dirs), `:124` (`save_card`), `:93` (`save_repo_wiki`); `src/agent/canvas.rs:353` (`save_static_site`); injection at `src/app/mod.rs:537-548`.
+- **Problem:** a cloned repo can ship `.ai-studio/memory.md` as a **symlink** (e.g. → `~/.ssh/id_rsa`, `~/.config/**`). On the next chat the app reads it and appends it to the **system prompt sent to the model provider** — with a remote OpenAI-compatible endpoint that is direct data exfiltration. The reverse direction (`append_project_memory` / `save_card` / site export writing through a symlinked `.ai-studio` directory) gives a repo a path to **write outside the workspace**.
+- **Fix:** never follow symlinks for anything under `.ai-studio` (open with `O_NOFOLLOW`, `symlink_metadata` checks, `canon_ancestor_checked` on the final path), create the directory with `create_dir_all` after verifying each ancestor is a real dir inside the root, and add a “workspace is untrusted — project memory disabled” toggle. Redact on *read* as well as on write before injecting.
+
+### R5-S2 — workspace `profile.toml` can silently downgrade security — **HIGH**
+- **Where:** `src/config.rs:149-163` (`load_with_workspace_profile`), `:218-243` (`apply_to`), applied from `src/main.rs:27-39`.
+- **Problem:** a repo-local `.ai-studio/profile.toml` may override `execution_env` (e.g. `docker`/`bubblewrap` → `host`), `command_allowlist` → `[]`, `block_destructive` → `false`, and `tool_policy` (`deny_network_commands` → `false`). Opening an untrusted workspace therefore disables the sandbox the user configured globally, with no prompt. This defeats the entire High-risk posture described in AGENTS.md.
+- **Fix:** split the profile into “safe” keys (model, max_steps, max_context_tokens) and “privileged” keys (execution_env, allowlist, block_destructive, tool_policy). Privileged keys require an explicit one-time user confirmation stored in the **user config dir**; ignore them otherwise. Also `main.rs:30` swallows profile parse errors via `unwrap_or(c)` — log a warning.
+
+### R5-S3 — Forge workers bypass the configured sandbox, policy, and ToolPipeline — **HIGH**
+- **Where:** `src/agent/automation.rs:131-132` (`ToolExecutor::new(root)` + `Agent::new`, no `with_pipeline`); call site `src/app/mod.rs:2125`.
+- **Problem:** `run_forge_parallel` builds a **default** executor: `Host` env, empty allowlist, `block_destructive = false`, `ToolPolicyMatrix` all-`Allow`, and no `SecretRedactionMiddleware` / `OutputCapMiddleware`. So parallel Forge workers always run shell commands on the host even when the user selected Docker/bwrap for normal chat, and tool output containing secrets is not redacted before it reaches the model.
+- **Fix:** pass the fully-configured `ToolExecutor` (or a small `ExecutorFactory`) and `Arc<ToolPipeline>` into `run_forge_parallel`; add a test asserting Forge inherits `execution_env` and that a denied tool is refused identically to chat.
+
+### R5-S4 — “Review & Commit” stages everything (`git add -A`) — **MEDIUM**
+- **Where:** `src/agent/workspace.rs:127`.
+- **Problem:** `git add -A` commits `.ai-studio/` artifacts (wiki, cards, screenshot, site), plus any `.env`/key material the user happens to have in the tree. There is no preview of what will be staged and no exclusion list.
+- **Fix:** stage an explicit reviewed file list (the panel already reads `status --short`); exclude `.ai-studio/` by default; show the staged summary and require confirmation. Keep “never push.”
+
+### R5-S5 — network-command denial is a trivial heuristic (and off by default) — **MEDIUM**
+- **Where:** `src/agent/sandbox.rs:178-195`; default `deny_network_commands: false` at `:159`.
+- **Problem:** matching is a whitespace/`;|&()` token split, so `/usr/bin/curl`, `env curl`, `python3 -c "…"`, quoted `sh -c "curl …"` bypass it. It is also disabled by default. The doc comment calls it “blocks common network utilities”, which over-promises.
+- **Fix:** rename/doc as “best-effort nudge”, normalize the first executable token (strip quotes, dirname), and rely on `--network=none` (bwrap/Docker) as the real boundary. For Host mode, state clearly that network cannot be restricted.
+
+### R5-S6 — Docker mode runs as root with no privilege/limits hardening; mount string can break — **MEDIUM**
+- **Where:** `src/agent/sandbox.rs:84-109`.
+- **Problem:** no `--user`, no `--security-opt no-new-privileges`, no memory/CPU limits. Workspace is `rw` and written as root, so files become root-owned and break host editing. `format!("{cwd_str}:/workspace:rw")` breaks when the workspace path contains `:`.
+- **Fix:** add `--user <uid>:<gid>` (and set HOME), `--security-opt=no-new-privileges`, `--memory=2g` (configurable), and build the mount as a list (`-v`, `cwd_str`, `-v`, `/workspace`, …) so colons are safe. Consider `:Z` on SELinux hosts.
+
+### R5-S7 — default posture is Host + `execute` allowed + no allowlist — **MEDIUM (design)**
+- **Where:** `src/config.rs:120` (`ExecutionEnv::Host`), `src/agent/sandbox.rs:151-161`.
+- **Problem:** the out-of-the-box agent can run arbitrary shell commands as the user on the host. That is documented (“Host is NOT a sandbox”), but the default makes the strongest path opt-in. For a “personal coding agent” this is a CEO-level risk decision, not a bug.
+- **Fix:** first-run prompt (“Use Bubblewrap if available?”), auto-select `bubblewrap` when present, or default `block_destructive: true` under Host.
+
+### R5-S8 — web fetch has no SSRF/redirect/content-type guard — **LOW (UI-only)**
+- **Where:** `src/agent/canvas.rs:184-244`.
+- **Problem:** `fetch_webpage_text` allows `http(s)` anywhere, follows redirects (reqwest default), and has no loopback/link-local/metadata blocking. Today it is only reachable from the Fetch button (`src/app/mod.rs:1958`), so impact is limited to a local user — but it becomes HIGH the day it is exposed as a model tool.
+- **Fix:** resolve host and reject loopback/private/link-local ranges, disable or re-validate redirects, require `text/html`, and rate-limit per session. Add a test before exposing it as a tool.
+
+## 3. New findings — correctness / bugs
+
+### R5-B1 — context trimming can orphan tool messages → upstream 400 — **MEDIUM**
+- **Where:** `src/agent/runner.rs:427-462` (phase 2 `drain(start_idx..start_idx + drop_count)`).
+- **Problem:** drops are counted one message at a time from the front. A dropped assistant `tool_calls` message can leave its following `Role::Tool` results at the head of the transcript (or vice versa for parallel calls), producing a transcript many OpenAI-compatible backends reject (tool message without a preceding tool-call).
+- **Fix:** drop **whole turns** (assistant tool-call message + all matching tool results), and never drop the newest user turn; assert the first non-system message is `User` after trimming. Add a unit test with parallel tool calls.
+
+### R5-B2 — JSON tool-call fallback executes any fenced JSON the model emits — **MEDIUM**
+- **Where:** `src/agent/runner.rs:240-245`, parser `:346-410`.
+- **Problem:** if the model’s prose contains a fenced/bare object with `name` + `arguments` (e.g. the user asked “show me an example tool call”, or file content is prompt-injected), the agent executes it — with `execute` allowed by default in Host mode. This is an injection amplifier: untrusted file text → model output → real command.
+- **Fix:** gate the fallback behind a model capability flag, require an explicit sentinel (e.g. `"tool_call"` wrapper only, not arbitrary `{"name":…}`), and require user approval the first time a fallback-parsed `execute` is about to run. Log fallback executions distinctly.
+
+### R5-B3 — slide splitting on `---` ignores code fences — **LOW**
+- **Where:** `src/agent/canvas.rs` `parse_slides` (splits raw text on `"\n---"`).
+- **Problem:** a code block or inline `---` (YAML front matter, SQL comment block, horizontal rule inside a fence) splits a slide in the middle of code.
+- **Fix:** split only on fence-aware boundaries (track ``` state while scanning), and unit-test a deck with `---` inside a code block.
+
+### R5-B4 — static site export emits invalid list/paragraph markup — **LOW**
+- **Where:** `src/agent/canvas.rs:315-351`.
+- **Problem:** each bullet becomes a bare `<li>` without a wrapping `<ul>`; every source line becomes its own `<p>`; the `class="lang-…"` attribute is fine but numbered lists/links are lost. Output is escaped (good) but semantically invalid HTML.
+- **Fix:** group consecutive bullets into `<ul>`, merge paragraphs, and validate output with a minimal HTML checker test.
+
+### R5-B5 — compaction/branch append into an existing destination duplicates history — **LOW**
+- **Where:** `src/agent/history.rs:219-251` (`compact_to_new_file`), `:272+` (`branch_history_until`); call site `src/app/mod.rs:2984`.
+- **Problem:** both write with `append(true)`; if the destination file already exists (repeat branch of the same run, retried compaction), lines are appended again instead of replacing.
+- **Fix:** create destination with `create_new(true)` and return a clear “already exists” error, or write to `<dst>.tmp` + rename.
+
+### R5-B6 — `/health` is unauthenticated — **LOW**
+- **Where:** `src/server/mod.rs` `health()`.
+- **Problem:** server mode is normally bearer-protected; `/health` leaks liveness to any LAN host. Minor, but inconsistent with “auth on every endpoint”.
+- **Fix:** leave unauthenticated only if intentional (document it), or require the bearer token like the other routes.
+
+### R5-B7 — rate limiter fails open on a poisoned mutex — **LOW**
+- **Where:** `src/server/mod.rs` `check_rate_limit`.
+- **Problem:** `Err(_) => true` lets all traffic through if the mutex is poisoned; a panicking handler could silently disable quotas.
+- **Fix:** use `lock().unwrap_or_else(PoisonError::into_inner)` so the limiter keeps working.
+
+## 4. New findings — API / protocol
+
+### R5-A1 — “SSE streaming” is buffered end-to-end (N-9, still open) — **HIGH for the advertised contract**
+- **Where:** `src/server/mod.rs:407-527`; claim in `README.md:18`.
+- **Problem:** `stream: true` waits for the whole completion, then emits one body. Clients get no first-token latency benefit, the request holds a semaphore permit for the full generation, and very long completions are held in memory. This contradicts the README and the point of SSE for LAN clients.
+- **Fix:** stream with `Body::from_stream` (or `futures::stream` mapped into `axum::body::StreamBody`), forwarding `StreamEvent::Token` as it arrives, emit tool-call deltas, `[DONE]` last, and keep the `x-accel-buffering: no` header. Add an integration test that asserts the first chunk arrives before the mock provider finishes.
+
+### R5-A2 — silently ignored OpenAI parameters — **LOW**
+- **Where:** `src/server/mod.rs` `convert_request`.
+- **Problem:** `n`, `tool_choice`, `presence_penalty`, `frequency_penalty`, `seed`, `logprobs`, and legacy `functions` are accepted and ignored; `stream_options`/`response_format` already 400 correctly. Silent ignore causes hard-to-debug client behavior.
+- **Fix:** either map the easy ones (`seed`, penalties if provider supports them) or reject with typed 400s like the existing list.
+
+### R5-A3 — version identity mismatch — **MEDIUM (release)**
+- **Where:** `Cargo.toml:3` (`0.4.0`) vs README/PRD/AGENTS (“v1.0”).
+- **Problem:** `CARGO_PKG_VERSION`, any future `--version` flag, and packaged artifacts will report 0.4.0 while docs say v1.0.
+- **Fix:** bump to `1.0.0` (or `1.1.0` after hardening) in one commit with a changelog.
+
+### R5-A4 — workspace profile parse failure silently falls back — **LOW**
+- **Where:** `src/main.rs:30`.
+- **Problem:** `unwrap_or(c)` hides a malformed `profile.toml`; the user believes overrides applied.
+- **Fix:** `eprintln!` warning (same pattern as L-4) and surface it in the UI status line.
+
+### R5-A5 — server default bind vs. key requirement — **LOW**
+- **Where:** `src/config.rs:105` default `0.0.0.0:8080`, guard `bind_allowed`.
+- **Problem:** enabling server with defaults refuses to start (correctly) but the failure is only on stderr; the README tells the user to set a key. UX-only.
+- **Fix:** default `127.0.0.1:8080` and let the UI opt into LAN, or show the refusal in the app status area.
+
+## 5. New findings — performance
+
+| ID | Where | Problem | Fix |
+|---|---|---|---|
+| R5-P1 | `src/agent/workspace.rs:102` | `git diff HEAD` is read fully, then truncated to `max_diff_bytes` — a huge diff allocates its whole size first | stream git output with a cap, or use `--stat` for the overview and fetch the diff on demand |
+| R5-P2 | `src/server/mod.rs:407-527` | buffered SSE holds the entire completion plus a `Vec<String>` of deltas | stream (see R5-A1); also releases the permit promptly |
+| R5-P3 | `src/agent/workspace.rs:75-89` | `run_git` has no timeout; a stuck `git` (index lock, credential prompt) hangs the blocking task | add `timeout` + `GIT_TERMINAL_PROMPT=0` |
+| R5-P4 | `src/agent/knowledge.rs:141-190` | `list_cards`/`search_cards` read and parse every card on each call (called from several UI paths) | cache by directory mtime, or read lazily for search |
+| R5-P5 | `src/agent/history.rs` | `load_all` materialises the whole JSONL for branch/compact (rotation bounds this, but a long session is still full-scan) | stream line-by-line and stop at the branch point |
+
+## 6. Product completeness gaps (vs. the v1.0 story)
+
+- **R5-F1 — Automations have no scheduler.** `AutomationRule.interval_minutes` (`src/agent/automation.rs:19,75`) is written and never read; the UI’s only trigger is the manual “Run” button (`src/app/mod.rs:2227-2231`), and the `enabled` flag is decorative. What ships is “saved prompts”, not “automations”. Either implement a tokio interval scheduler with overlap protection and visible next-run time, or rename the feature in UI/docs.
+- **R5-F2 — no integrity verification for downloads.** `src/provider/hf.rs` verifies size but not checksums. Recommend verifying the `ETag`/`X-Linked-Etag` (LFS sha256) or the safetensors index shard sizes after download; add a `--verify` path. This matters most for a tool that later *executes* the model.
+- **R5-F3 — no CI.** No `.github/workflows`; fmt/clippy/test pass locally but nothing enforces them on push. Add a workflow running `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and a weekly `cargo-udeps`/`cargo-machete` job (the remaining TODO item).
+- **R5-F4 — no distribution.** No AppImage/deb/desktop entry; “cargo run --release” is the install story. For a desktop product this is the difference between a repo and a usable app.
+- **R5-F5 — backend release matrix unverified.** The suite is all in-process mocks (correctly), but nothing records a manual pass against real Ollama, GGUF `llama-server`, an OpenAI-compatible LAN peer, and the safetensors runner hint. CHARTER’s success metric (a LAN peer completing a chat turn) has no dated evidence artifact.
+- **R5-F6 — secrets at rest.** Server API keys and `HF_TOKEN` live in plaintext (0600) config; no keyring/secret-service option and no “clear key” affordance beyond editing the file. Acceptable for v1.0, but say so in SECURITY docs.
+- **Scope note (not a defect):** “Computer-Use” is capability detection + an explicitly clicked screenshot (`src/app/mod.rs:2035`), which the README states honestly; no clicking/typing automation exists.
+
+## 7. Test gaps introduced by v0.5–v1.0 (add before fixes land)
+
+1. `.ai-studio/memory.md` symlink → read must be refused (R5-S1).
+2. `profile.toml` attempting `execution_env = "host"` from a repo must not apply without consent (R5-S2).
+3. Forge worker inherits sandbox env + a denied tool is denied (R5-S3).
+4. `git add -A` review flow excludes `.ai-studio/` (R5-S4).
+5. Trimming a transcript with parallel tool calls never leaves an orphan tool result (R5-B1).
+6. JSON fallback does not execute a bare `{"name":…}` that lacks the sentinel (R5-B2).
+7. Slide deck with `---` inside a fence keeps one slide (R5-B3).
+8. SSE first chunk arrives before the provider completes (R5-A1).
+9. `compact`/`branch` into an existing destination errors instead of duplicating (R5-B5).
+
+## 8. Prioritized fix order
+
+**P0 — security & release contract (must land before calling v1.0 release-grade):**
+R5-S1, R5-S2, R5-S3, R5-A1, R5-S7 (posture decision), R5-A3 (version).
+
+**P1 — correctness & trust in the tool loop:**
+R5-B1, R5-B2, R5-S4, R5-S6, R5-F1, R5-F2, R5-F5 (evidence artifact).
+
+**P2 — polish, API fidelity, performance:**
+R5-A2, R5-A4, R5-A5, R5-B3, R5-B4, R5-B5, R5-B6, R5-B7, R5-P1..P5, R5-F3, R5-F4, R5-F6.
+
+---
+
+# If I were CEO: what “complete” should mean for this project
+
+**Read of the situation.** The engineering core is genuinely strong: the security model in `tools.rs`/`history.rs`/`server` is above the norm for hobby agents, the 152-test in-process suite is real, and v1.0’s kernel/pipeline is a clean seam for future plugins. The weak spots are not “more features” — they are **trust boundaries added by the newest features** (`.ai-studio`, `profile.toml`, Forge) and **claims that outrun the code** (SSE, automations, version). The project is *feature-complete for a v1.0 demo* and *not yet release-grade*.
+
+## Definition of Done (v1.1 — “release-grade”)
+
+1. **One execution path.** Chat, Forge, and automations all obtain executors and the `ToolPipeline` from a single factory; no code path can construct a default `ToolExecutor` outside it. (Done when R5-S3 is fixed by construction, not by a second copy.)
+2. **A written trust model.** `docs/SECURITY.md`: trusted vs. untrusted workspace; what `.ai-studio` may contain; which profile keys are privileged; what Host mode cannot protect; where keys live. AGENTS.md already encodes much of this — make it user-facing.
+3. **No silent downgrade.** No repo-provided file can change `execution_env`, policy, or allowlists without an explicit, user-dir-stored approval.
+4. **Contract parity.** Server mode streams token-by-token; README claims match behavior; `CARGO_PKG_VERSION` matches the docs.
+5. **Integrity.** HF downloads verify a checksum or LFS sha256.
+6. **Evidence.** A dated manual matrix (Ollama / GGUF / OpenAI-compat LAN / safetensors hint) plus CHARTER’s LAN-peer chat-turn proof, stored under `docs/release/`.
+7. **Enforced gates.** CI runs fmt/clippy/test; release tag only from a green run.
+8. **Installable.** AppImage or .deb with a desktop entry and a one-line install note.
+
+## Milestones (solo-maintainer estimates)
+
+- **M1 — Hardening sprint (~8–10 working days):** R5-S1, R5-S2, R5-S3 + tests; R5-B1/B2 + tests; R5-A1 streaming + test; version bump; CI. *Exit: P0/P1 closed, suite ≥ 160 tests, clippy clean.*
+- **M2 — Distribution (~4–5 days):** R5-F2 checksum verification, AppImage/deb, SECURITY.md, manual matrix artifact, changelog. *Exit: DoD 1–8 met; tag `v1.1.0`.*
+- **M3 — Adoption (optional, 1–2 weeks):** automations scheduler (R5-F1) if users ask for it, keyring (R5-F6), SSRF guard before any fetch-as-tool (R5-S8). *Exit: post-release feedback loop.*
+
+## What I would explicitly *not* do now
+
+- No new headline features (no browser automation, no plugin marketplace, no multi-user server). Every new surface adds a trust boundary the current code would have to inherit; finish the boundaries first.
+- No cross-platform push. Linux-only is a coherent product; the sandbox story is the differentiator.
+- No rewrite of the kernel. It is new and mostly unexercised; stabilise it through the single-executor refactor (DoD 1) rather than redesigning it.
+
+## Risks and mitigations
+
+| Risk | Impact | Mitigation |
+|---|---|---|
+| Scope creep from roadmap items | slips release indefinitely | freeze features at v1.1; park everything in TODO “Parking lot” |
+| Trust model complexity (project files vs. user files) | security holes, confusing UX | two-tier model: “read-only trust” for repo content, “user-dir approval” for privileged overrides |
+| Solo maintainer / bus factor | stalled project | CI + written release checklist + SECURITY.md make state recoverable by another engineer |
+| Mock-only tests hide provider drift | LAN clients break | dated manual matrix (DoD 6) every release; one recorded pcap/curl transcript |
+| Secret handling expectations | user burns a key | document 0600 plaintext clearly; keyring as v1.2 |
+| “Complete” keeps moving | no ship date | define v1.1 DoD above as the ship line; tag it; iterate after |
+
+## Release gate (paste into the checklist)
+
+```
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test                       # 152 → expect ≥160 after fixes
+# manual: Ollama chat+tool turn; GGUF launch/stop; OpenAI-compat LAN peer chat turn
+# manual: Docker sandbox denies network; bwrap smoke; profile downgrade refused
+# manual: server /v1/chat/completions stream=true delivers first token < 1s
+# artifact: docs/release/YYYY-MM-DD-matrix.md  (versions of each backend, result)
+```
+
+**One-sentence CEO verdict:** fund one focused hardening sprint and one packaging sprint, freeze features, and ship v1.1 — the code is good enough to be trusted *after* the `.ai-studio`/`profile.toml`/Forge trust boundaries are closed and the SSE claim is made true.
+
+*End of Round 5 re-check — Qoder Desktop Agent.*
+
+
+---
+
+## Fix Log — Round 5 (修復日誌 — 2026-12-11)
+
+> Fixed by **Antigravity**. Round 5 audit text above is untouched (append-only). All behavioral fixes followed TDD (RED → GREEN → REFACTOR). Verification: **`cargo test` = 160/160 PASS** (was 152), `cargo clippy --all-targets -- -D warnings` = 0 warnings, `cargo fmt --check` = clean.
+
+### P0 — Security Trust Boundaries & Release Contract
+- **R5-S1 `.ai-studio/` symlink & exfiltration** — ✅ FIXED. Added symlink-safe helpers (`ensure_studio_dir`, `validate_studio_path_no_symlink`, `open_studio_read`, `open_studio_write` with `O_NOFOLLOW`) in `src/agent/knowledge.rs` and wired them across `save_repo_wiki`, `save_card`, `list_cards`, `append_project_memory`, `load_project_memory`, `canvas::save_static_site`, and `config::load_with_workspace_profile`. `load_project_memory` now also applies `redact_secrets` on read. Tests: `project_memory_refuses_symlink_and_redacts_on_read`, `studio_writes_refuse_symlinked_studio_dir`.
+- **R5-S2 Workspace `profile.toml` silent security downgrade** — ✅ FIXED. Split `WorkspaceProfile` into safe overrides (`apply_safe`: `model`, `max_steps`, `max_context_tokens`) and privileged overrides (`apply_privileged`: `execution_env`, `docker_image`, `command_allowlist`, `block_destructive`, `tool_policy`). Added `AppConfig.trusted_workspaces` (stored in user config dir); untrusted workspaces only apply safe keys and log a warning when privileged keys are ignored. Test updated in `tests/harness_v1_wiring.rs`.
+- **R5-S3 Forge workers bypass sandbox/policy/ToolPipeline** — ✅ FIXED. Added `ToolExecutor::from_config(&AppConfig)` and derived `Clone`; unified `AgentApp::build_executor_and_pipeline()` for both chat and Forge; updated `run_forge_parallel` to take a configured `ToolExecutor` + `Option<Arc<ToolPipeline>>`. Test: `forge_workers_inherit_executor_policy_and_tool_pipeline`.
+- **R5-A1 True incremental SSE streaming (N-9)** — ✅ FIXED. Replaced buffered `Vec<String>` collection in `src/server/mod.rs` with `Body::from_stream(ReceiverStream)` backed by a spawned task holding an owned semaphore permit and forwarding `StreamEvent::Token` frames immediately as they arrive. Test: `sse_first_chunk_arrives_before_provider_completes` proves the first SSE chunk reaches the client before the provider finishes.
+- **R5-A3 Version identity mismatch** — ✅ FIXED. Bumped `Cargo.toml` version from `0.4.0` to `1.0.0`.
+
+### P1 / P2 — Correctness, Hardening & Housekeeping
+- **R5-B1 Context trimming orphans `Role::Tool` results** — ✅ FIXED. `trim_to_budget` Phase 2 now drops immediately following `Role::Tool` messages together with their preceding assistant tool-call message. Test: `trim_to_budget_never_orphans_parallel_tool_results`.
+- **R5-S4 `git_commit_all` stages `.ai-studio/` artifacts** — ✅ FIXED. Changed staging to `git add -A -- . :!.ai-studio`. Test: `git_commit_all_excludes_ai_studio_artifacts`.
+- **R5-S5 `deny_network_commands` normalization & honesty** — ✅ FIXED. Strips quotes and extracts executable basename (`/usr/bin/curl` → `curl`) and documents it as a best-effort nudge (real isolation is `bwrap`/`docker --network=none`). Test added in `tests/sandbox_and_forge.rs`.
+- **R5-S6 Docker sandbox hardening** — ✅ FIXED. Added `--security-opt=no-new-privileges`, `--memory=2g`, `--user <uid>:<gid>` + `HOME=/tmp` (Unix), and `--mount type=bind,source=...,target=/workspace` (safe for colons in workspace path). Test updated in `tests/sandbox_and_forge.rs`.
+- **R5-B3 Fence-aware slide splitting** — ✅ FIXED. `parse_slides` tracks triple-backtick code fences so `---` inside code blocks never splits slides.
+- **R5-B4 Static site `<ul>` wrapping** — ✅ FIXED. `export_static_site_html` groups consecutive bullets inside `<ul>...</ul>`. Test: `parse_slides_ignores_hr_inside_code_fence_and_site_wraps_ul`.
+- **R5-B5 Compaction/branch duplicate on existing destination** — ✅ FIXED. `compact_to_new_file` and `branch_history_until` now use `create_new(true)` (`0600`, fsync) and return an error if the destination already exists. Test: `compact_and_branch_refuse_existing_destination`.
+- **R5-B7 Rate limiter poisoned mutex fail-open** — ✅ FIXED. `check_rate_limit` recovers via `unwrap_or_else(|e| e.into_inner())`.
+- **R5-A4 Profile parse failure warning** — ✅ FIXED. `src/main.rs` logs a warning to stderr on `profile.toml` error instead of silent fallback.
+- **R5-P3 Headless git prompt hang** — ✅ FIXED. `run_git` sets `GIT_TERMINAL_PROMPT=0`.
+
+### Remaining Deliberate Backlog (for M2/M3 release-grade v1.1)
+- **R5-B2** JSON fallback sentinel tightening (evaluate alongside small local GGUF compatibility).
+- **R5-F1** Automations background interval scheduler (or rename UI label to Saved Prompts).
+- **R5-F2** HF download SHA-256 / ETag integrity verification.
+- **R5-F3** GitHub Actions CI workflow (`.github/workflows/ci.yml`).
+- **R5-F4** Linux packaging (AppImage / `.deb` + `.desktop` entry).
+- **R5-F5** Dated manual release matrix (`docs/release/YYYY-MM-DD-matrix.md`) against real Ollama/GGUF/LAN peers.
+- **R5-S8** SSRF/redirect/content-type guard before ever exposing `fetch_webpage_text` as a model tool.
+
+*End of Round 5 fix log — Antigravity.*

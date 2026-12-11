@@ -292,9 +292,32 @@ pub fn parse_markdown_blocks(markdown: &str) -> Vec<CanvasBlock> {
 }
 
 /// Split a Markdown presentation deck on `---` rules into slides (`presentations`).
+/// Fence-aware: `---` lines inside triple-backtick code blocks do not split slides (R5-B3).
 pub fn parse_slides(markdown: &str) -> Vec<Slide> {
+    let mut chunks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            cur.push_str(line);
+            cur.push('\n');
+            continue;
+        }
+        if !in_fence && trimmed == "---" {
+            chunks.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push_str(line);
+        cur.push('\n');
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+
     let mut slides = Vec::new();
-    for (idx, chunk) in markdown.split("\n---").enumerate() {
+    for (idx, chunk) in chunks.iter().enumerate() {
         let blocks = parse_markdown_blocks(chunk);
         if blocks.is_empty() {
             continue;
@@ -312,11 +335,17 @@ pub fn parse_slides(markdown: &str) -> Vec<Slide> {
 }
 
 /// Render Markdown content into a self-contained, XSS-escaped static HTML5 page (`sites`).
+/// Groups consecutive bullet items inside `<ul>...</ul>` (R5-B4).
 pub fn export_static_site_html(title: &str, markdown: &str) -> String {
     let safe_title = escape_html(title.trim());
     let blocks = parse_markdown_blocks(markdown);
     let mut body = String::new();
+    let mut in_list = false;
     for b in blocks {
+        if !matches!(b, CanvasBlock::Bullet(_)) && in_list {
+            body.push_str("</ul>\n");
+            in_list = false;
+        }
         match b {
             CanvasBlock::Heading { level, text } => {
                 let tag = match level {
@@ -327,6 +356,10 @@ pub fn export_static_site_html(title: &str, markdown: &str) -> String {
                 body.push_str(&format!("<{tag}>{}</{tag}>\n", escape_html(&text)));
             }
             CanvasBlock::Bullet(text) => {
+                if !in_list {
+                    body.push_str("<ul>\n");
+                    in_list = true;
+                }
                 body.push_str(&format!("<li>{}</li>\n", escape_html(&text)));
             }
             CanvasBlock::CodeBlock { lang, code } => {
@@ -341,6 +374,9 @@ pub fn export_static_site_html(title: &str, markdown: &str) -> String {
             }
         }
     }
+    if in_list {
+        body.push_str("</ul>\n");
+    }
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <title>{safe_title}</title>\n\
@@ -349,12 +385,13 @@ pub fn export_static_site_html(title: &str, markdown: &str) -> String {
     )
 }
 
-/// Save static site HTML to `<workspace>/.ai-studio/site/index.html`.
+/// Save static site HTML to `<workspace>/.ai-studio/site/index.html` (symlink-safe, R5-S1).
 pub fn save_static_site(root: &Path, title: &str, markdown: &str) -> std::io::Result<PathBuf> {
-    let dir = root.join(".ai-studio").join("site");
-    std::fs::create_dir_all(&dir)?;
+    use std::io::Write;
+    let dir = super::knowledge::ensure_studio_dir(root, &["site"])?;
     let path = dir.join("index.html");
     let html = export_static_site_html(title, markdown);
-    std::fs::write(&path, html)?;
+    let mut f = super::knowledge::open_studio_write(&path, false)?;
+    f.write_all(html.as_bytes())?;
     Ok(path)
 }

@@ -232,8 +232,36 @@ pub fn compact_to_new_file(
     let min_keep = run_ids[keep_from];
     let kept: Vec<StoredMessage> = all.into_iter().filter(|m| m.run_id >= min_keep).collect();
     let count = kept.len();
-    append_batch(dst, &kept)?;
+    write_batch_new_file(dst, &kept)?;
     Ok(count)
+}
+
+/// Write a batch into a strictly NEW file (`create_new(true)`, 0600 perms, fsync)
+/// so compaction/branching never duplicates lines into an existing destination (R5-B5).
+fn write_batch_new_file(
+    path: impl AsRef<Path>,
+    msgs: &[StoredMessage],
+) -> Result<(), HistoryError> {
+    use std::io::Write;
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    for m in msgs {
+        writeln!(file, "{}", serde_json::to_string(&redact_message(m))?)?;
+    }
+    file.sync_all()?;
+    Ok(())
 }
 
 /// Append many lines with ONE file open (Round 2 audit 3.4), redacting
@@ -279,7 +307,7 @@ pub fn branch_history_until(
         .filter(|m| m.run_id <= up_to_run_id)
         .collect();
     let count = filtered.len();
-    append_batch(dst_path, &filtered)?;
+    write_batch_new_file(dst_path, &filtered)?;
     Ok(count)
 }
 

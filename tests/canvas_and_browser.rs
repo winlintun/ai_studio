@@ -104,3 +104,18 @@ fn linux_screenshot_command_picks_wayland_or_x11_tool() {
     let none = LinuxDesktopCapabilities::default();
     assert!(build_screenshot_command(&none, out).is_err());
 }
+
+#[test]
+fn parse_slides_ignores_hr_inside_code_fence_and_site_wraps_ul() {
+    // R5-B3: `---` inside a fenced code block must not split slides.
+    let deck = "# Intro\n```yaml\n---\nkey: value\n---\n```\n\n---\n\n# Second\n- A\n- B\n";
+    let slides = parse_slides(deck);
+    assert_eq!(slides.len(), 2, "got slides: {slides:?}");
+    assert_eq!(slides[0].title, "Intro");
+    assert_eq!(slides[1].title, "Second");
+
+    // R5-B4: consecutive bullets are wrapped in <ul>...</ul>.
+    let html = export_static_site_html("List Test", "# Items\n- First\n- Second\n\nParagraph");
+    assert!(html.contains("<ul>\n<li>First</li>\n<li>Second</li>\n</ul>"));
+    assert!(html.contains("<p>Paragraph</p>"));
+}

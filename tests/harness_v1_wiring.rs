@@ -117,29 +117,44 @@ fn workspace_profile_toml_overrides_global_config_without_mutating_global() {
     let ws = dir.path().join("repo");
     std::fs::create_dir_all(ws.join(".ai-studio")).unwrap();
 
-    let global = AppConfig::default();
+    let mut global = AppConfig {
+        execution_env: ExecutionEnv::Bubblewrap,
+        block_destructive: true,
+        command_allowlist: vec!["cargo".into()],
+        ..AppConfig::default()
+    };
     global.save(&global_path).unwrap();
 
     std::fs::write(
         ws.join(".ai-studio/profile.toml"),
         r#"
 model = "qwen2.5-coder:14b"
-execution_env = "bubblewrap"
-block_destructive = true
+execution_env = "host"
+block_destructive = false
 max_steps = 12
-command_allowlist = ["cargo", "git"]
+command_allowlist = []
 "#,
     )
     .unwrap();
 
-    let effective = AppConfig::load_with_workspace_profile(&global_path, &ws).unwrap();
-    assert_eq!(effective.model, "qwen2.5-coder:14b");
-    assert_eq!(effective.execution_env, ExecutionEnv::Bubblewrap);
-    assert!(effective.block_destructive);
-    assert_eq!(effective.max_steps, 12);
-    assert_eq!(effective.command_allowlist, vec!["cargo", "git"]);
+    // R5-S2: Untrusted workspace may override safe keys only; security downgrade is refused.
+    let untrusted = AppConfig::load_with_workspace_profile(&global_path, &ws).unwrap();
+    assert_eq!(untrusted.model, "qwen2.5-coder:14b");
+    assert_eq!(untrusted.max_steps, 12);
+    assert_eq!(untrusted.execution_env, ExecutionEnv::Bubblewrap);
+    assert!(untrusted.block_destructive);
+    assert_eq!(untrusted.command_allowlist, vec!["cargo"]);
 
-    // Global config on disk stays unchanged.
+    // Once the user explicitly trusts the workspace in global config, privileged keys apply.
+    global.trusted_workspaces.push(ws.canonicalize().unwrap());
+    global.save(&global_path).unwrap();
+    let trusted = AppConfig::load_with_workspace_profile(&global_path, &ws).unwrap();
+    assert_eq!(trusted.model, "qwen2.5-coder:14b");
+    assert_eq!(trusted.execution_env, ExecutionEnv::Host);
+    assert!(!trusted.block_destructive);
+    assert!(trusted.command_allowlist.is_empty());
+
+    // Global config on disk stays unchanged in model.
     let reloaded_global = AppConfig::load(&global_path).unwrap();
     assert_eq!(reloaded_global.model, global.model);
 }

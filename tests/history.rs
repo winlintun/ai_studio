@@ -547,3 +547,33 @@ fn from_outcome_tail_persists_step_numbers_on_tool_lines() {
     assert_eq!(call2.step, Some(2));
     assert_eq!(res2.step, Some(2));
 }
+
+#[test]
+fn compact_and_branch_refuse_existing_destination() {
+    use ai_studio_agent::agent::history::{branch_history_until, compact_to_new_file};
+
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src.jsonl");
+    let dst = dir.path().join("dst.jsonl");
+    let msg = StoredMessage {
+        run_id: 1,
+        role: "user".into(),
+        content: "hello".into(),
+        tool_name: None,
+        tool_call_id: None,
+        step: None,
+    };
+    ai_studio_agent::agent::history::append(&src, &msg).unwrap();
+
+    // First compact creates dst cleanly.
+    assert_eq!(compact_to_new_file(&src, &dst, 1).unwrap(), 1);
+    // R5-B5: repeating compact or branch into an existing dst must error instead of duplicating.
+    assert!(compact_to_new_file(&src, &dst, 1).is_err());
+    assert!(branch_history_until(&src, &dst, 1).is_err());
+    assert_eq!(
+        ai_studio_agent::agent::history::load_all(&dst)
+            .unwrap()
+            .len(),
+        1
+    );
+}

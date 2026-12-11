@@ -77,3 +77,70 @@ fn security_scan_flags_hardcoded_secret_tokens() {
         "findings: {findings:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn project_memory_refuses_symlink_and_redacts_on_read() {
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    let secret_file = outside.path().join("id_rsa");
+    std::fs::write(&secret_file, "TOP_SECRET_PRIVATE_KEY_MATERIAL").unwrap();
+
+    let ws = tempfile::tempdir().unwrap();
+    let studio = ws.path().join(".ai-studio");
+    std::fs::create_dir_all(&studio).unwrap();
+    symlink(&secret_file, studio.join("memory.md")).unwrap();
+
+    // R5-S1: symlinked memory.md must never be read or appended to.
+    let mem = load_project_memory(ws.path());
+    assert!(
+        mem.is_empty(),
+        "symlinked memory.md must not be read, got: {mem:?}"
+    );
+    assert!(
+        append_project_memory(ws.path(), "new note").is_err(),
+        "append_project_memory must refuse symlinked memory.md"
+    );
+
+    // Real memory.md with a secret written by an untrusted repo must be redacted on read.
+    std::fs::remove_file(studio.join("memory.md")).unwrap();
+    std::fs::write(
+        studio.join("memory.md"),
+        "- Note with sk-0123456789abcdefghijklmno\n",
+    )
+    .unwrap();
+    let mem2 = load_project_memory(ws.path());
+    assert!(mem2.contains("Note with"));
+    assert!(
+        !mem2.contains("sk-0123456789abcdefghijklmno"),
+        "memory.md must be redacted on read: {mem2:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn studio_writes_refuse_symlinked_studio_dir() {
+    use ai_studio_agent::agent::canvas::save_static_site;
+    use ai_studio_agent::agent::knowledge::save_repo_wiki;
+    use std::os::unix::fs::symlink;
+
+    let outside = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    symlink(outside.path(), ws.path().join(".ai-studio")).unwrap();
+
+    let card = KnowledgeCard {
+        id: "escape".into(),
+        title: "Escape".into(),
+        tags: vec![],
+        body: "should not write outside".into(),
+    };
+    assert!(save_card(ws.path(), &card).is_err());
+    assert!(save_repo_wiki(ws.path()).is_err());
+    assert!(append_project_memory(ws.path(), "escape").is_err());
+    assert!(save_static_site(ws.path(), "Site", "# Hi").is_err());
+    assert!(
+        std::fs::read_dir(outside.path()).unwrap().next().is_none(),
+        "nothing may be written outside workspace via symlinked .ai-studio"
+    );
+}

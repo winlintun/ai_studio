@@ -368,6 +368,45 @@ fn trim_to_budget_preserves_system_and_summarizes_oldest_tool_outputs_first() {
     );
 }
 
+#[test]
+fn trim_to_budget_never_orphans_parallel_tool_results() {
+    use ai_studio_agent::agent::runner::trim_to_budget;
+
+    let msgs = vec![
+        Message::system("sys"),
+        Message::user("first turn"),
+        Message::assistant_tool_calls(
+            "running tools",
+            vec![
+                ToolCall {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "b.txt"}),
+                },
+            ],
+        ),
+        Message::tool_result("c1", "result one"),
+        Message::tool_result("c2", "result two"),
+        Message::assistant("done with first turn"),
+        Message::user("second turn question"),
+    ];
+
+    // Budget tight enough to force Phase 2 dropping past the assistant tool_calls message.
+    let trimmed = trim_to_budget(&msgs, 45);
+    let first_non_sys = trimmed.iter().find(|m| m.role != Role::System).unwrap();
+    assert_ne!(
+        first_non_sys.role,
+        Role::Tool,
+        "R5-B1: Role::Tool must never be orphaned at head of trimmed transcript: {trimmed:?}"
+    );
+    assert_eq!(trimmed.last().unwrap().content, "second turn question");
+}
+
 // ---- v0.5: AgentMode (Ask/Plan/Agent/Goal) & @file mentions ----------------
 
 #[tokio::test]

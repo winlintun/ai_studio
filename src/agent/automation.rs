@@ -1,6 +1,6 @@
 //! Local Automations & Forge Parallel Multi-Worker Orchestration (v0.8).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 
 use super::runner::{Agent, AgentMode};
 use super::tools::ToolExecutor;
+use crate::harness::ToolPipeline;
 use crate::provider::{LlmProvider, Message};
 
 /// One saved local automation prompt rule (`automations`).
@@ -107,10 +108,15 @@ pub struct ForgeWorkerResult {
 
 /// Execute multiple independent `Agent` workers concurrently with bounded concurrency,
 /// returning results in the exact input order.
+///
+/// Every worker clones the caller-supplied `executor` and attaches `pipeline` so Forge
+/// inherits the exact sandbox (`ExecutionEnv`), allowlist, `ToolPolicyMatrix`, and
+/// `ToolPipeline` middlewares configured for chat (R5-S3).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_forge_parallel(
     provider: Arc<dyn LlmProvider>,
-    workspace_root: PathBuf,
+    executor: ToolExecutor,
+    pipeline: Option<Arc<ToolPipeline>>,
     model: String,
     mode: AgentMode,
     max_steps: usize,
@@ -124,12 +130,15 @@ pub async fn run_forge_parallel(
     for (idx, task) in tasks.into_iter().enumerate() {
         let sem = sem.clone();
         let provider = provider.clone();
-        let root = workspace_root.clone();
+        let worker_executor = executor.clone();
+        let worker_pipeline = pipeline.clone();
         let model = model.clone();
         let handle = tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
-            let executor = ToolExecutor::new(root);
-            let mut agent = Agent::new(provider, executor);
+            let mut agent = Agent::new(provider, worker_executor);
+            if let Some(p) = worker_pipeline {
+                agent = agent.with_pipeline(p);
+            }
             agent.mode = mode;
             agent.max_steps = max_steps;
             agent.max_context_tokens = max_context_tokens;

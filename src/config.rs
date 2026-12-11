@@ -93,6 +93,9 @@ pub struct AppConfig {
     pub docker_image: String,
     /// Per-tool authorization policy matrix (v0.8).
     pub tool_policy: ToolPolicyMatrix,
+    /// Workspaces explicitly trusted by the user to apply privileged
+    /// `.ai-studio/profile.toml` overrides (execution_env, allowlist, policy) (R5-S2).
+    pub trusted_workspaces: Vec<PathBuf>,
 }
 
 impl Default for AppConfig {
@@ -120,6 +123,7 @@ impl Default for AppConfig {
             execution_env: ExecutionEnv::Host,
             docker_image: "debian:bookworm-slim".into(),
             tool_policy: ToolPolicyMatrix::default(),
+            trusted_workspaces: Vec::new(),
         }
     }
 }
@@ -143,22 +147,57 @@ impl AppConfig {
         }
     }
 
+    /// Returns true if `workspace_root` (canonicalized) is in `self.trusted_workspaces`.
+    pub fn is_workspace_trusted(&self, workspace_root: impl AsRef<Path>) -> bool {
+        let Ok(canon_ws) = workspace_root.as_ref().canonicalize() else {
+            return false;
+        };
+        self.trusted_workspaces.iter().any(|p| {
+            p.canonicalize()
+                .map(|c| c == canon_ws)
+                .unwrap_or_else(|_| p == &canon_ws)
+        })
+    }
+
     /// Load global config from `global_path`, then layer any optional
     /// workspace-local overrides from `<workspace_root>/.ai-studio/profile.toml`
     /// without mutating the global config file (v1.0 Profile & Patch Config).
+    ///
+    /// Security (R5-S1, R5-S2):
+    /// - Refuses symlinked `.ai-studio` or `profile.toml`.
+    /// - Safe keys (`model`, `max_steps`, `max_context_tokens`) always apply.
+    /// - Privileged keys (`execution_env`, `docker_image`, `command_allowlist`,
+    ///   `block_destructive`, `tool_policy`) apply ONLY if the workspace is listed
+    ///   in `trusted_workspaces` (stored in the user config file).
     pub fn load_with_workspace_profile(
         global_path: impl AsRef<Path>,
         workspace_root: impl AsRef<Path>,
     ) -> Result<Self, ConfigError> {
+        use std::io::Read;
         let mut cfg = Self::load(global_path)?;
-        let profile_path = workspace_root
-            .as_ref()
-            .join(".ai-studio")
-            .join("profile.toml");
-        if let Ok(raw) = std::fs::read_to_string(&profile_path) {
-            let patch: WorkspaceProfile = toml::from_str(&raw)?;
-            patch.apply_to(&mut cfg);
+        let ws = workspace_root.as_ref();
+        let profile_path =
+            match crate::agent::knowledge::validate_studio_path_no_symlink(ws, &["profile.toml"]) {
+                Ok(p) => p,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cfg),
+                Err(e) => {
+                    eprintln!("[ai-studio-agent] warning: ignoring .ai-studio/profile.toml: {e}");
+                    return Ok(cfg);
+                }
+            };
+        let mut raw = String::new();
+        crate::agent::knowledge::open_studio_read(&profile_path)?
+            .take(64 * 1024)
+            .read_to_string(&mut raw)?;
+        let patch: WorkspaceProfile = toml::from_str(&raw)?;
+        let trusted = cfg.is_workspace_trusted(ws);
+        if patch.has_privileged_overrides() && !trusted {
+            eprintln!(
+                "[ai-studio-agent] warning: workspace {} is not in trusted_workspaces; ignoring privileged keys in .ai-studio/profile.toml",
+                ws.display()
+            );
         }
+        patch.apply_to_with_trust(&mut cfg, trusted);
         Ok(cfg)
     }
 
@@ -215,10 +254,30 @@ pub struct WorkspaceProfile {
 }
 
 impl WorkspaceProfile {
-    pub fn apply_to(&self, cfg: &mut AppConfig) {
+    /// Returns true if this profile specifies any security-sensitive override.
+    pub fn has_privileged_overrides(&self) -> bool {
+        self.execution_env.is_some()
+            || self.docker_image.is_some()
+            || self.command_allowlist.is_some()
+            || self.block_destructive.is_some()
+            || self.tool_policy.is_some()
+    }
+
+    /// Apply only non-security-sensitive overrides (`model`, `max_steps`, `max_context_tokens`).
+    pub fn apply_safe(&self, cfg: &mut AppConfig) {
         if let Some(m) = &self.model {
             cfg.model = m.clone();
         }
+        if let Some(s) = self.max_steps {
+            cfg.max_steps = s;
+        }
+        if let Some(c) = self.max_context_tokens {
+            cfg.max_context_tokens = c;
+        }
+    }
+
+    /// Apply security-sensitive overrides (only call for explicitly trusted workspaces).
+    pub fn apply_privileged(&self, cfg: &mut AppConfig) {
         if let Some(env) = self.execution_env {
             cfg.execution_env = env;
         }
@@ -231,14 +290,21 @@ impl WorkspaceProfile {
         if let Some(b) = self.block_destructive {
             cfg.block_destructive = b;
         }
-        if let Some(s) = self.max_steps {
-            cfg.max_steps = s;
-        }
-        if let Some(c) = self.max_context_tokens {
-            cfg.max_context_tokens = c;
-        }
         if let Some(p) = &self.tool_policy {
             cfg.tool_policy = p.clone();
         }
+    }
+
+    /// Apply safe overrides, and privileged overrides only when `allow_privileged` is true.
+    pub fn apply_to_with_trust(&self, cfg: &mut AppConfig, allow_privileged: bool) {
+        self.apply_safe(cfg);
+        if allow_privileged {
+            self.apply_privileged(cfg);
+        }
+    }
+
+    /// Backwards-compatible helper: applies safe keys only (never silently downgrades security).
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        self.apply_safe(cfg);
     }
 }

@@ -70,9 +70,8 @@ fn check_rate_limit(state: &AppState, client_ip: &str) -> bool {
     let Some(limit) = state.cfg.rate_limit_per_min else {
         return true;
     };
-    let Ok(mut map) = state.rate_limiter.lock() else {
-        return true;
-    };
+    // R5-B7: recover poisoned mutex instead of failing open.
+    let mut map = state.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     let window = std::time::Duration::from_secs(60);
     // Periodically prune stale entries so memory stays bounded.
@@ -395,59 +394,70 @@ async fn chat_completions(
 
     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
-    // P-7: cap concurrent upstream calls so LAN clients cannot saturate the
-    // (usually single) local model.
-    let _permit = st.permits.acquire().await;
-
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
     if stream {
-        let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
-        let chat_fut = st.provider.chat_stream(&req, tok_tx);
-        let mut streamed_tokens: Vec<String> = Vec::new();
-        let collect_fut = async {
-            while let Some(StreamEvent::Token(delta)) = tok_rx.recv().await {
-                streamed_tokens.push(delta);
-            }
+        // P-7 + R5-A1: acquire owned semaphore permit held for the lifetime of
+        // the streaming task, and stream SSE frames incrementally via Body::from_stream.
+        let Ok(permit) = st.permits.clone().acquire_owned().await else {
+            return openai_error(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "server_error",
+                "server shutting down",
+            );
         };
-        let (res, ()) = tokio::join!(chat_fut, collect_fut);
-        match res {
-            Ok(resp) => {
-                let id = format!("chatcmpl-{}", uuid_like());
-                let finish_reason = if resp.tool_calls.is_empty() {
-                    "stop"
-                } else {
-                    "tool_calls"
-                };
-                let mut sse = String::new();
-                // Emit incremental token chunks when multiple deltas arrived, or
-                // one combined delta frame (preserving compatibility with all
-                // OpenAI SSE clients).
-                if streamed_tokens.len() > 1 {
-                    for (idx, tok) in streamed_tokens.iter().enumerate() {
-                        let mut delta = json!({"content": tok});
-                        if idx == 0 {
-                            delta["role"] = json!("assistant");
-                        }
-                        let chunk = json!({
-                            "id": id,
-                            "object": "chat.completion.chunk",
-                            "model": req.model,
-                            "created": created,
-                            "choices": [{
-                                "index": 0,
-                                "delta": delta,
-                                "finish_reason": Value::Null,
-                            }],
-                        });
-                        sse.push_str(&format!("data: {chunk}\n\n"));
+        let (sse_tx, sse_rx) =
+            tokio::sync::mpsc::channel::<Result<String, std::convert::Infallible>>(64);
+        let provider = st.provider.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let id = format!("chatcmpl-{}", uuid_like());
+            let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+            let chat_fut = provider.chat_stream(&req, tok_tx);
+            let mut emitted_any = false;
+            let sse_tx_fwd = sse_tx.clone();
+            let model_fwd = req.model.clone();
+            let id_fwd = id.clone();
+            let forward_fut = async {
+                while let Some(StreamEvent::Token(delta)) = tok_rx.recv().await {
+                    let mut delta_obj = json!({"content": delta});
+                    if !emitted_any {
+                        delta_obj["role"] = json!("assistant");
+                        emitted_any = true;
                     }
-                    let mut final_delta = json!({});
-                    if !resp.tool_calls.is_empty() {
-                        final_delta["tool_calls"] = Value::Array(
+                    let chunk = json!({
+                        "id": id_fwd,
+                        "object": "chat.completion.chunk",
+                        "model": model_fwd,
+                        "created": created,
+                        "choices": [{
+                            "index": 0,
+                            "delta": delta_obj,
+                            "finish_reason": Value::Null,
+                        }],
+                    });
+                    if sse_tx_fwd
+                        .send(Ok(format!("data: {chunk}\n\n")))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            };
+            let (res, ()) = tokio::join!(chat_fut, forward_fut);
+            match res {
+                Ok(resp) => {
+                    let finish_reason = if resp.tool_calls.is_empty() {
+                        "stop"
+                    } else {
+                        "tool_calls"
+                    };
+                    let tool_calls_val = if !resp.tool_calls.is_empty() {
+                        Some(Value::Array(
                             resp.tool_calls
                                 .iter()
                                 .enumerate()
@@ -456,11 +466,24 @@ async fn chat_completions(
                                         "index": i,
                                         "id": tc.id,
                                         "type": "function",
-                                        "function": {"name": tc.name, "arguments": tc.arguments.to_string()},
+                                        "function": {
+                                            "name": tc.name,
+                                            "arguments": tc.arguments.to_string()
+                                        },
                                     })
                                 })
                                 .collect(),
-                        );
+                        ))
+                    } else {
+                        None
+                    };
+                    let mut final_delta = if emitted_any {
+                        json!({})
+                    } else {
+                        json!({"role": "assistant", "content": resp.content})
+                    };
+                    if let Some(tcs) = tool_calls_val {
+                        final_delta["tool_calls"] = tcs;
                     }
                     let final_chunk = json!({
                         "id": id,
@@ -473,59 +496,38 @@ async fn chat_completions(
                             "finish_reason": finish_reason,
                         }],
                     });
-                    sse.push_str(&format!("data: {final_chunk}\n\ndata: [DONE]\n\n"));
-                } else {
-                    let mut delta = json!({"role": "assistant", "content": resp.content});
-                    if !resp.tool_calls.is_empty() {
-                        delta["tool_calls"] = Value::Array(
-                            resp.tool_calls
-                                .iter()
-                                .enumerate()
-                                .map(|(i, tc)| {
-                                    json!({
-                                        "index": i,
-                                        "id": tc.id,
-                                        "type": "function",
-                                        "function": {"name": tc.name, "arguments": tc.arguments.to_string()},
-                                    })
-                                })
-                                .collect(),
-                        );
-                    }
-                    let chunk = json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "model": req.model,
-                        "created": created,
-                        "choices": [{
-                            "index": 0,
-                            "delta": delta,
-                            "finish_reason": finish_reason,
-                        }],
+                    let _ = sse_tx
+                        .send(Ok(format!("data: {final_chunk}\n\ndata: [DONE]\n\n")))
+                        .await;
+                }
+                Err(e) => {
+                    eprintln!("[server] upstream provider error: {e}");
+                    let err_chunk = json!({
+                        "error": {
+                            "message": "the upstream model provider failed",
+                            "type": "api_error"
+                        }
                     });
-                    sse.push_str(&format!("data: {chunk}\n\ndata: [DONE]\n\n"));
-                }
-                match axum::response::Response::builder()
-                    .header("content-type", "text/event-stream")
-                    .header("cache-control", "no-cache")
-                    .header("x-accel-buffering", "no")
-                    .body(axum::body::Body::from(sse))
-                {
-                    Ok(resp) => resp,
-                    // B-13: never panic in a handler.
-                    Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    let _ = sse_tx
+                        .send(Ok(format!("data: {err_chunk}\n\ndata: [DONE]\n\n")))
+                        .await;
                 }
             }
-            Err(e) => {
-                eprintln!("[server] upstream provider error: {e}");
-                openai_error(
-                    axum::http::StatusCode::BAD_GATEWAY,
-                    "api_error",
-                    "the upstream model provider failed",
-                )
-            }
+        });
+        match axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .header("cache-control", "no-cache")
+            .header("x-accel-buffering", "no")
+            .body(axum::body::Body::from_stream(ReceiverStream(sse_rx)))
+        {
+            Ok(resp) => resp,
+            // B-13: never panic in a handler.
+            Err(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         }
     } else {
+        // P-7: cap concurrent upstream calls so LAN clients cannot saturate the
+        // (usually single) local model.
+        let _permit = st.permits.acquire().await;
         match st.provider.chat(&req).await {
             Ok(resp) => {
                 let finish_reason = if resp.tool_calls.is_empty() {
@@ -582,4 +584,18 @@ pub async fn serve(
     )
     .await
     .map_err(std::io::Error::other)
+}
+
+/// Minimal `futures_core::Stream` adapter over a Tokio mpsc receiver for true incremental SSE (R5-A1).
+struct ReceiverStream(tokio::sync::mpsc::Receiver<Result<String, std::convert::Infallible>>);
+
+impl futures_core::Stream for ReceiverStream {
+    type Item = Result<String, std::convert::Infallible>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        self.0.poll_recv(cx)
+    }
 }

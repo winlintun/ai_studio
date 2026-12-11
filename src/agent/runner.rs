@@ -447,13 +447,19 @@ pub fn trim_to_budget(messages: &[Message], max_tokens: usize) -> Vec<Message> {
         }
     }
     // Phase 2: drop oldest non-system messages (preserving index 0 if System
-    // and always keeping the last message).
+    // and always keeping the last message), dropping any immediately following
+    // `Role::Tool` results with their preceding assistant tool-call so tool
+    // messages are never orphaned (R5-B1).
     let start_idx = usize::from(trimmed.first().is_some_and(|m| m.role == Role::System));
     let mut drop_count = 0usize;
     let max_droppable = trimmed.len().saturating_sub(start_idx + 1);
     while total > max_tokens && drop_count < max_droppable {
         total = total.saturating_sub(message_tokens(&trimmed[start_idx + drop_count]));
         drop_count += 1;
+        while drop_count < max_droppable && trimmed[start_idx + drop_count].role == Role::Tool {
+            total = total.saturating_sub(message_tokens(&trimmed[start_idx + drop_count]));
+            drop_count += 1;
+        }
     }
     if drop_count > 0 {
         trimmed.drain(start_idx..start_idx + drop_count);

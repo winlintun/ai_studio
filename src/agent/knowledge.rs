@@ -14,6 +14,107 @@ const CARDS_DIR: &str = "cards";
 const MEMORY_FILE: &str = "memory.md";
 const WIKI_FILE: &str = "repo-wiki.md";
 
+/// Ensure `<root>/.ai-studio[/subdirs...]` exists without following any symlink (R5-S1).
+pub(crate) fn ensure_studio_dir(root: &Path, subdirs: &[&str]) -> std::io::Result<PathBuf> {
+    let canon_root = root.canonicalize()?;
+    let mut cur = canon_root.clone();
+    for part in std::iter::once(STUDIO_DIR).chain(subdirs.iter().copied()) {
+        cur = cur.join(part);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("refusing to follow symlink at {}", cur.display()),
+                    ));
+                }
+                if !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("expected directory at {}", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&cur)?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let canon_dir = cur.canonicalize()?;
+    if !canon_dir.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "studio directory escapes workspace root",
+        ));
+    }
+    Ok(canon_dir)
+}
+
+/// Validate that `<root>/.ai-studio/<rel_parts...>` contains no symlinks and stays inside `root` (R5-S1).
+pub(crate) fn validate_studio_path_no_symlink(
+    root: &Path,
+    rel_parts: &[&str],
+) -> std::io::Result<PathBuf> {
+    let canon_root = root.canonicalize()?;
+    let mut cur = canon_root.clone();
+    for part in std::iter::once(STUDIO_DIR).chain(rel_parts.iter().copied()) {
+        cur = cur.join(part);
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to follow symlink at {}", cur.display()),
+            ));
+        }
+    }
+    let canon = cur.canonicalize()?;
+    if !canon.starts_with(&canon_root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "studio path escapes workspace root",
+        ));
+    }
+    Ok(canon)
+}
+
+/// Open a studio file for reading with `O_NOFOLLOW` on Unix (R5-S1).
+pub(crate) fn open_studio_read(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+/// Open a studio file for writing/appending without following symlinks (R5-S1).
+pub(crate) fn open_studio_write(path: &Path, append: bool) -> std::io::Result<std::fs::File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to write through symlink at {}", path.display()),
+            ));
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if append {
+        opts.append(true);
+    } else {
+        opts.truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
 /// One reusable knowledge card stored as Markdown under `.ai-studio/cards/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCard {
@@ -91,11 +192,12 @@ pub fn generate_repo_wiki(root: &Path) -> std::io::Result<String> {
 
 /// Generate and save `<workspace>/.ai-studio/repo-wiki.md`.
 pub fn save_repo_wiki(root: &Path) -> std::io::Result<(PathBuf, String)> {
+    use std::io::Write;
     let wiki = generate_repo_wiki(root)?;
-    let dir = root.join(STUDIO_DIR);
-    std::fs::create_dir_all(&dir)?;
+    let dir = ensure_studio_dir(root, &[])?;
     let path = dir.join(WIKI_FILE);
-    std::fs::write(&path, &wiki)?;
+    let mut f = open_studio_write(&path, false)?;
+    f.write_all(wiki.as_bytes())?;
     Ok((path, wiki))
 }
 
@@ -122,8 +224,8 @@ fn first_doc_line(path: &Path) -> Option<String> {
 
 /// Save a knowledge card to `<workspace>/.ai-studio/cards/<id>.md`.
 pub fn save_card(root: &Path, card: &KnowledgeCard) -> std::io::Result<PathBuf> {
-    let dir = root.join(STUDIO_DIR).join(CARDS_DIR);
-    std::fs::create_dir_all(&dir)?;
+    use std::io::Write;
+    let dir = ensure_studio_dir(root, &[CARDS_DIR])?;
     let safe = sanitize_id(&card.id);
     let path = dir.join(format!("{safe}.md"));
     let body = redact_secrets(&card.body);
@@ -133,16 +235,20 @@ pub fn save_card(root: &Path, card: &KnowledgeCard) -> std::io::Result<PathBuf> 
         card.tags.join(", "),
         body.trim()
     );
-    std::fs::write(&path, content)?;
+    let mut f = open_studio_write(&path, false)?;
+    f.write_all(content.as_bytes())?;
     Ok(path)
 }
 
 /// Load all knowledge cards from `<workspace>/.ai-studio/cards/`.
 pub fn list_cards(root: &Path) -> std::io::Result<Vec<KnowledgeCard>> {
-    let dir = root.join(STUDIO_DIR).join(CARDS_DIR);
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
+    use std::io::Read;
+    let dir = match validate_studio_path_no_symlink(root, &[CARDS_DIR]) {
+        Ok(d) if d.is_dir() => d,
+        Ok(_) => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
     let mut cards = Vec::new();
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;
@@ -150,9 +256,19 @@ pub fn list_cards(root: &Path) -> std::io::Result<Vec<KnowledgeCard>> {
         if path.extension().and_then(|s| s.to_str()) != Some("md") {
             continue;
         }
-        let Ok(raw) = std::fs::read_to_string(&path) else {
+        if std::fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Ok(f) = open_studio_read(&path) else {
             continue;
         };
+        let mut raw = String::new();
+        if f.take(64 * 1024).read_to_string(&mut raw).is_err() {
+            continue;
+        }
         let id = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -249,32 +365,36 @@ pub fn import_markdown_file(root: &Path, src_rel_path: &str) -> Result<Knowledge
     Ok(card)
 }
 
-/// Append a secret-redacted note to `<workspace>/.ai-studio/memory.md` (zero-overwrite).
+/// Append a secret-redacted note to `<workspace>/.ai-studio/memory.md` (zero-overwrite, symlink-safe).
 pub fn append_project_memory(root: &Path, note: &str) -> std::io::Result<()> {
     use std::io::Write;
     let trimmed = note.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
-    let dir = root.join(STUDIO_DIR);
-    std::fs::create_dir_all(&dir)?;
+    let dir = ensure_studio_dir(root, &[])?;
     let path = dir.join(MEMORY_FILE);
     let safe = redact_secrets(trimmed);
-    let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
+    let mut f = open_studio_write(&path, true)?;
     writeln!(f, "- {safe}")?;
     Ok(())
 }
 
-/// Load `<workspace>/.ai-studio/memory.md` (bounded to 4 KiB; empty if missing).
+/// Load `<workspace>/.ai-studio/memory.md` (symlink-safe, secret-redacted on read, bounded to 4 KiB).
 pub fn load_project_memory(root: &Path) -> String {
-    let path = root.join(STUDIO_DIR).join(MEMORY_FILE);
-    match std::fs::read_to_string(path) {
-        Ok(s) => s.chars().take(4096).collect(),
-        Err(_) => String::new(),
+    use std::io::Read;
+    let Ok(path) = validate_studio_path_no_symlink(root, &[MEMORY_FILE]) else {
+        return String::new();
+    };
+    let Ok(f) = open_studio_read(&path) else {
+        return String::new();
+    };
+    let mut raw = String::new();
+    if f.take(16 * 1024).read_to_string(&mut raw).is_err() {
+        return String::new();
     }
+    let redacted = redact_secrets(&raw);
+    redacted.chars().take(4096).collect()
 }
 
 /// Lightweight local static security scan (`code-security` / `better-harness`).

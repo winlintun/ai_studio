@@ -75,3 +75,40 @@ fn git_review_commit_and_snapshot_roundtrip() {
     );
     assert!(!list_snapshots(dir.path()).unwrap().is_empty());
 }
+
+#[test]
+fn git_commit_all_excludes_ai_studio_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {:?}", out);
+    };
+    run(&["init"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+
+    std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".ai-studio")).unwrap();
+    std::fs::write(dir.path().join(".ai-studio/memory.md"), "- private note\n").unwrap();
+
+    git_commit_all(dir.path(), "feat: add main").expect("commit ok");
+
+    // R5-S4: `.ai-studio/` must not be committed by `git_commit_all`.
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["ls-tree", "-r", "--name-only", "HEAD"])
+        .output()
+        .unwrap();
+    let committed = String::from_utf8_lossy(&out.stdout);
+    assert!(committed.contains("main.rs"));
+    assert!(
+        !committed.contains(".ai-studio"),
+        ".ai-studio artifacts must be excluded from commit, got: {committed}"
+    );
+}

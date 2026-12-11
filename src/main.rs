@@ -27,7 +27,16 @@ fn main() -> eframe::Result<()> {
     let cfg = match AppConfig::load(&cfg_path) {
         Ok(c) => {
             let ws = c.workspace_root.clone();
-            AppConfig::load_with_workspace_profile(&cfg_path, &ws).unwrap_or(c)
+            match AppConfig::load_with_workspace_profile(&cfg_path, &ws) {
+                Ok(merged) => merged,
+                Err(e) => {
+                    eprintln!(
+                        "[ai-studio-agent] warning: failed to load workspace profile in {}: {e} — using global config",
+                        ws.display()
+                    );
+                    c
+                }
+            }
         }
         Err(e) => {
             eprintln!(
