@@ -184,6 +184,34 @@ pub fn max_run_id(stored: &[StoredMessage]) -> u64 {
     stored.iter().map(|m| m.run_id).max().unwrap_or(0)
 }
 
+/// Daily rotated history path: `<dir>/history-<YYYYMMDD>.jsonl` (v0.4 item 7).
+pub fn rotated_path(dir: impl AsRef<Path>, date_yyyymmdd: &str) -> std::path::PathBuf {
+    dir.as_ref().join(format!("history-{date_yyyymmdd}.jsonl"))
+}
+
+/// Zero-overwrite compaction (v0.4 item 7): reads `src`, keeps only lines from
+/// the last `keep_last_runs` distinct `run_id`s, and writes them to a NEW file
+/// `dst` (0600 perms, secret-redacted). `src` is never modified or truncated.
+pub fn compact_to_new_file(
+    src: impl AsRef<Path>,
+    dst: impl AsRef<Path>,
+    keep_last_runs: usize,
+) -> Result<usize, HistoryError> {
+    let all = load_all(src)?;
+    if all.is_empty() || keep_last_runs == 0 {
+        return Ok(0);
+    }
+    let mut run_ids: Vec<u64> = all.iter().map(|m| m.run_id).collect();
+    run_ids.sort_unstable();
+    run_ids.dedup();
+    let keep_from = run_ids.len().saturating_sub(keep_last_runs);
+    let min_keep = run_ids[keep_from];
+    let kept: Vec<StoredMessage> = all.into_iter().filter(|m| m.run_id >= min_keep).collect();
+    let count = kept.len();
+    append_batch(dst, &kept)?;
+    Ok(count)
+}
+
 /// Append many lines with ONE file open (Round 2 audit 3.4), redacting
 /// secrets (Round 3 S-5), owner-only perms (S-4) and one final fsync (B-5).
 pub fn append_batch(path: impl AsRef<Path>, msgs: &[StoredMessage]) -> Result<(), HistoryError> {

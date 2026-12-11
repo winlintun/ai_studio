@@ -99,6 +99,8 @@ pub struct AgentApp {
     edit_api_key: String,
     edit_server_api_key: String,
     edit_root: String,
+    edit_allowlist: String,
+    edit_max_context_tokens: String,
     backend_kind: BackendKind,
 
     // GGUF backend state (v0.2 item 1).
@@ -196,6 +198,8 @@ impl AgentApp {
             edit_api_key,
             edit_server_api_key: cfg.server_api_key.clone().unwrap_or_default(),
             edit_root: cfg.workspace_root.to_string_lossy().into_owned(),
+            edit_allowlist: cfg.command_allowlist.join(", "),
+            edit_max_context_tokens: cfg.max_context_tokens.to_string(),
             backend_kind,
             edit_gguf_model_path,
             edit_gguf_binary,
@@ -278,7 +282,9 @@ impl AgentApp {
         self.busy = true;
 
         let provider = self.provider.clone();
-        let executor = ToolExecutor::new(self.cfg.workspace_root.clone());
+        let mut executor = ToolExecutor::new(self.cfg.workspace_root.clone());
+        executor.command_allowlist = self.cfg.command_allowlist.clone();
+        executor.block_destructive = self.cfg.block_destructive;
         let model = self.cfg.model.clone();
         let mut messages = vec![Message::system(SYSTEM_PROMPT)];
         messages.extend(self.transcript.clone());
@@ -287,14 +293,16 @@ impl AgentApp {
         // then persists `user + assistant + tool` lines of THIS turn.
         let input_len = messages.len() - 1;
         let max_steps = self.cfg.max_steps;
+        let max_context_tokens = self.cfg.max_context_tokens;
         let run_id = self.run_counter;
         let history_path = self.history_path.clone();
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
             let mut agent = Agent::new(provider, executor);
-            // Honor the configured step budget (error.md 2.5).
+            // Honor the configured step & context budgets (error.md 2.5, v0.4).
             agent.max_steps = max_steps;
+            agent.max_context_tokens = max_context_tokens;
 
             // B-3/B-12/B-14: the runner gets an inner channel; this bridge
             // forwards live events, HOLDS `Finished` until after the history
@@ -739,6 +747,15 @@ impl AgentApp {
             );
 
         self.cfg.model = self.edit_model.trim().to_string();
+        self.cfg.command_allowlist = self
+            .edit_allowlist
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if let Ok(budget) = self.edit_max_context_tokens.trim().parse::<usize>() {
+            self.cfg.max_context_tokens = budget;
+        }
         let mut gguf_launch_spec: Option<(String, PathBuf, u16, Vec<String>)> = None;
 
         match self.backend_kind {
@@ -930,6 +947,22 @@ impl AgentApp {
 
                     ui.label("Workspace root (沙盒根目錄):");
                     ui.text_edit_singleline(&mut self.edit_root);
+                    ui.end_row();
+                    ui.label("Command safety:");
+                    ui.checkbox(
+                        &mut self.cfg.block_destructive,
+                        "block destructive shell commands",
+                    );
+                    ui.end_row();
+                    ui.label("Command allow-list:");
+                    egui::TextEdit::singleline(&mut self.edit_allowlist)
+                        .hint_text("optional, e.g. cargo, git, ls (blank = any)")
+                        .show(ui);
+                    ui.end_row();
+                    ui.label("Context token budget:");
+                    egui::TextEdit::singleline(&mut self.edit_max_context_tokens)
+                        .hint_text("8192 (0 = unlimited)")
+                        .show(ui);
                     ui.end_row();
                     ui.label("Server mode:");
                     ui.checkbox(&mut self.cfg.server_enabled, "share model on LAN");

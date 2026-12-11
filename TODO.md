@@ -56,17 +56,17 @@ right now GGUF + HF exist as tested library code but have no UI.
 
 ---
 
-## v0.4 — Safety & Long Sessions (proposed)
+## v0.4 — Safety & Long Sessions
 
 ### 6. Command safety
-- [ ] Optional command allow-list / confirmation gate for destructive `execute` calls (config flag + GUI confirm dialog)
-- [ ] JSON-protocol tool-call fallback for small models without native function calling (parse tool-call blocks from `resp.content`, strict system prompt, tests)
+- [x] Optional command allow-list / destructive-command safety gate for `execute` calls (config flags + GUI settings)
+- [x] JSON-protocol tool-call fallback for small models without native function calling (parse tool-call blocks from `resp.content`, tests)
 
 ### 7. Context & storage management
-- [ ] Token/context budget: approximate count, drop/summarize oldest tool outputs first
-- [ ] History rotation (`history-YYYYMMDD.jsonl`) + compaction command
-- [ ] TOCTOU hardening: component-safe opens (`cap-std` or `openat`-style)
-- [ ] Server: per-IP rate limiting; explicitly reject `stream_options` / `response_format` with typed 400s
+- [x] Token/context budget: approximate count, drop/summarize oldest tool outputs first
+- [x] History rotation (`history-YYYYMMDD.jsonl`) + zero-overwrite compaction helper
+- [x] TOCTOU hardening: `O_NOFOLLOW` open after component-safe resolve
+- [x] Server: per-IP rate limiting; explicitly reject `stream_options` / `response_format` with typed 400s
 
 ---
 

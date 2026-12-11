@@ -61,6 +61,12 @@ pub struct AppConfig {
     pub server_api_key: Option<String>,
     /// Max agent loop steps.
     pub max_steps: usize,
+    /// Optional command allow-list for `execute` (empty = unrestricted).
+    pub command_allowlist: Vec<String>,
+    /// Block destructive shell commands unless explicitly disabled/confirmed.
+    pub block_destructive: bool,
+    /// Approximate context token budget (0 = unlimited).
+    pub max_context_tokens: usize,
 }
 
 impl Default for AppConfig {
@@ -73,6 +79,9 @@ impl Default for AppConfig {
             server_bind: "0.0.0.0:8080".into(),
             server_api_key: None,
             max_steps: 8,
+            command_allowlist: Vec::new(),
+            block_destructive: false,
+            max_context_tokens: 8192,
         }
     }
 }

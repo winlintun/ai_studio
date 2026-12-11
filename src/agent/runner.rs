@@ -1,7 +1,9 @@
 //! Agent loop (代理迴圈) — model → tool calls → execute → results → model,
 //! until a final answer or the step limit.
 
-use crate::provider::{ChatRequest, LlmProvider, Message, ProviderError, StreamEvent};
+use crate::provider::{
+    next_call_id, ChatRequest, LlmProvider, Message, ProviderError, StreamEvent, ToolCall,
+};
 
 use super::tools::{ToolError, ToolExecutor};
 
@@ -64,6 +66,11 @@ pub struct Agent<P: LlmProvider> {
     pub executor: ToolExecutor,
     /// Maximum model round-trips per run.
     pub max_steps: usize,
+    /// Parse JSON tool-call blocks from `resp.content` when native `tool_calls`
+    /// are empty (v0.4 item 6 — small local model compatibility).
+    pub json_tool_fallback: bool,
+    /// Approximate token budget per model call (0 = unlimited, v0.4 item 7).
+    pub max_context_tokens: usize,
 }
 
 impl<P: LlmProvider> Agent<P> {
@@ -72,6 +79,8 @@ impl<P: LlmProvider> Agent<P> {
             provider,
             executor,
             max_steps: 8,
+            json_tool_fallback: true,
+            max_context_tokens: 0,
         }
     }
 
@@ -126,13 +135,18 @@ impl<P: LlmProvider> Agent<P> {
         let mut steps: Vec<StepLog> = Vec::new();
 
         for step in 1..=self.max_steps {
+            let outbound_messages = if self.max_context_tokens > 0 {
+                trim_to_budget(&transcript, self.max_context_tokens)
+            } else {
+                transcript.clone()
+            };
             let req = ChatRequest {
                 model: model.to_string(),
-                messages: transcript.clone(),
+                messages: outbound_messages,
                 tools: tools.clone(),
                 ..Default::default()
             };
-            let resp = if stream_tokens {
+            let mut resp = if stream_tokens {
                 if let Some(ev_tx) = events {
                     let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
                     let chat_fut = self.provider.chat_stream(&req, tok_tx);
@@ -149,6 +163,14 @@ impl<P: LlmProvider> Agent<P> {
             } else {
                 self.provider.chat(&req).await?
             };
+
+            // v0.4: JSON-protocol fallback for small models without native tool calls.
+            if resp.tool_calls.is_empty() && self.json_tool_fallback {
+                let parsed = parse_json_tool_calls(&resp.content);
+                if !parsed.is_empty() {
+                    resp.tool_calls = parsed;
+                }
+            }
 
             // No tool calls → final answer.
             if resp.tool_calls.is_empty() {
@@ -212,4 +234,116 @@ impl<P: LlmProvider> Agent<P> {
 
         Err(AgentError::MaxStepsExceeded(self.max_steps))
     }
+}
+
+/// Extract structured JSON tool calls from assistant text when a small local
+/// model does not support native OpenAI/Ollama tool calling (v0.4 item 6).
+///
+/// Supports fenced ```` ```json ... ``` ```` blocks or a bare JSON object with
+/// `{"name": "...", "arguments": {...}}`, `{"tool_call": {...}}`, or
+/// `{"tool_calls": [...]}`.
+pub fn parse_json_tool_calls(content: &str) -> Vec<ToolCall> {
+    let mut candidates: Vec<&str> = Vec::new();
+    let mut rest = content;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let body_start = after.find('\n').map(|n| n + 1).unwrap_or(0);
+        let body = &after[body_start..];
+        if let Some(end) = body.find("```") {
+            candidates.push(body[..end].trim());
+            rest = &body[end + 3..];
+        } else {
+            break;
+        }
+    }
+    if candidates.is_empty() {
+        let trimmed = content.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            candidates.push(trimmed);
+        }
+    }
+
+    let mut out = Vec::new();
+    for raw in candidates {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
+        if let Some(arr) = v.get("tool_calls").and_then(|x| x.as_array()) {
+            for item in arr {
+                if let Some(tc) = value_to_tool_call(item) {
+                    out.push(tc);
+                }
+            }
+        } else if let Some(inner) = v.get("tool_call") {
+            if let Some(tc) = value_to_tool_call(inner) {
+                out.push(tc);
+            }
+        } else if let Some(tc) = value_to_tool_call(&v) {
+            out.push(tc);
+        }
+    }
+    out
+}
+
+fn value_to_tool_call(v: &serde_json::Value) -> Option<ToolCall> {
+    let name = v.get("name")?.as_str()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let arguments = v
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !arguments.is_object() {
+        return None;
+    }
+    Some(ToolCall {
+        id: next_call_id(),
+        name: name.to_string(),
+        arguments,
+    })
+}
+
+/// Approximate token count (~4 chars/token + per-message framing overhead)
+/// for local model context-window budgeting (v0.4 item 7).
+pub fn approximate_tokens(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            let mut chars = m.content.len();
+            for tc in &m.tool_calls {
+                chars += tc.name.len() + tc.arguments.to_string().len();
+            }
+            chars.div_ceil(4) + 6
+        })
+        .sum()
+}
+
+/// Trim a transcript to fit within `max_tokens` (v0.4 item 7):
+/// 1. Preserves any leading `Role::System` message (stable prefix for KV cache).
+/// 2. First summarizes the oldest `Role::Tool` outputs.
+/// 3. If still over budget, drops the oldest non-system turns while keeping the
+///    latest message intact.
+pub fn trim_to_budget(messages: &[Message], max_tokens: usize) -> Vec<Message> {
+    use crate::provider::Role;
+    if max_tokens == 0 || approximate_tokens(messages) <= max_tokens {
+        return messages.to_vec();
+    }
+    let mut trimmed = messages.to_vec();
+    // Phase 1: summarize oldest tool outputs first.
+    for i in 0..trimmed.len() {
+        if approximate_tokens(&trimmed) <= max_tokens {
+            return trimmed;
+        }
+        if trimmed[i].role == Role::Tool && trimmed[i].content.len() > 80 {
+            trimmed[i].content = "[trimmed earlier tool output to fit context budget]".into();
+        }
+    }
+    // Phase 2: drop oldest non-system messages (preserving index 0 if System
+    // and always keeping the last message).
+    let start_idx = usize::from(trimmed.first().is_some_and(|m| m.role == Role::System));
+    while approximate_tokens(&trimmed) > max_tokens && trimmed.len() > start_idx + 1 {
+        trimmed.remove(start_idx);
+    }
+    trimmed
 }

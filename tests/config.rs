@@ -26,6 +26,7 @@ fn save_and_load_roundtrip() {
         server_bind: "0.0.0.0:9000".into(),
         server_api_key: Some("server-key".into()),
         max_steps: 12,
+        ..AppConfig::default()
     };
     cfg.save(&path)
         .expect("save should create parent dirs and write");

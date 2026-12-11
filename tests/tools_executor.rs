@@ -380,3 +380,53 @@ async fn execute_timeout_kills_orphaned_children() {
         "orphaned `sleep 61` must be killed with the group"
     );
 }
+
+// ---- v0.4: Command safety allow-list & destructive detection ---------------
+
+#[tokio::test]
+async fn execute_allowlist_permits_allowed_and_rejects_disallowed_or_chained() {
+    let (mut exe, _dir) = executor_in_tempdir();
+    exe.command_allowlist = vec!["echo".into(), "pwd".into()];
+
+    let ok = exe
+        .execute("execute", &json!({"command": "echo safe"}))
+        .await
+        .expect("allowed command must run");
+    assert_eq!(ok.trim(), "safe");
+
+    let err = exe
+        .execute("execute", &json!({"command": "ls -la"}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            ai_studio_agent::agent::tools::ToolError::CommandDenied(_)
+        ),
+        "disallowed command must be denied, got: {err}"
+    );
+
+    // Shell chaining must not bypass the allow-list.
+    let chained = exe
+        .execute("execute", &json!({"command": "echo ok; rm -rf /tmp/x"}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            chained,
+            ai_studio_agent::agent::tools::ToolError::CommandDenied(_)
+        ),
+        "chained command must be denied, got: {chained}"
+    );
+}
+
+#[test]
+fn is_command_destructive_flags_risky_commands() {
+    use ai_studio_agent::agent::tools::is_command_destructive;
+
+    assert!(is_command_destructive("rm -rf ./target"));
+    assert!(is_command_destructive("git reset --hard HEAD~1"));
+    assert!(is_command_destructive("sudo apt remove curl"));
+    assert!(!is_command_destructive("cargo test"));
+    assert!(!is_command_destructive("ls -la"));
+}

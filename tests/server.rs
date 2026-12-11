@@ -622,3 +622,70 @@ async fn stream_chunks_carry_model_created_and_no_cache_headers() {
         "chunk must carry created: {body}"
     );
 }
+
+// ---- v0.4: Typed 400 for unsupported params + per-IP rate limiting ---------
+
+#[tokio::test]
+async fn unsupported_stream_options_and_response_format_return_typed_400() {
+    let mock = ScriptedMock::new(vec![]);
+    let base = spawn_server(mock, ServerConfig::default()).await;
+    let client = reqwest::Client::new();
+
+    for param in ["stream_options", "response_format"] {
+        let resp = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                param: {"type": "json_object"},
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{param} must return 400"
+        );
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(param),
+            "body: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_enforces_per_ip_quota_with_429() {
+    let cfg = ServerConfig {
+        rate_limit_per_min: Some(2),
+        ..Default::default()
+    };
+    let mock = ScriptedMock::new(vec![
+        ChatResponse::text("1"),
+        ChatResponse::text("2"),
+        ChatResponse::text("3"),
+    ]);
+    let base = spawn_server(mock, cfg).await;
+    let client = reqwest::Client::new();
+    let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+
+    for expected in [
+        reqwest::StatusCode::OK,
+        reqwest::StatusCode::OK,
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let status = client
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(status, expected);
+    }
+}

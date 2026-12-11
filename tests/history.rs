@@ -378,3 +378,42 @@ fn config_file_is_owner_only() {
         mode & 0o777
     );
 }
+
+// ---- v0.4: Daily rotation path & zero-overwrite compaction -----------------
+
+#[test]
+fn rotated_path_formats_daily_file_and_compact_preserves_source() {
+    use ai_studio_agent::agent::history::{compact_to_new_file, rotated_path};
+
+    let dir = tempfile::tempdir().unwrap();
+    let daily = rotated_path(dir.path(), "20261211");
+    assert_eq!(daily, dir.path().join("history-20261211.jsonl"));
+
+    let src = dir.path().join("history.jsonl");
+    for run in 1..=5u64 {
+        let m = StoredMessage {
+            run_id: run,
+            role: "user".into(),
+            content: format!("turn-{run}"),
+            tool_name: None,
+            tool_call_id: None,
+        };
+        ai_studio_agent::agent::history::append(&src, &m).unwrap();
+    }
+
+    let dst = dir.path().join("history-compacted.jsonl");
+    let kept = compact_to_new_file(&src, &dst, 2).expect("compact ok");
+    assert_eq!(kept, 2);
+
+    // Zero-overwrite rule: original file stays completely untouched (5 lines).
+    assert_eq!(
+        ai_studio_agent::agent::history::load_all(&src)
+            .unwrap()
+            .len(),
+        5
+    );
+    let compacted = ai_studio_agent::agent::history::load_all(&dst).unwrap();
+    assert_eq!(compacted.len(), 2);
+    assert_eq!(compacted[0].run_id, 4);
+    assert_eq!(compacted[1].run_id, 5);
+}

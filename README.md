@@ -73,7 +73,7 @@ capped at 64 KiB (in-code constant) with a `[truncated]` notice.
 ## Development
 
 ```bash
-cargo test        # 101 tests — provider clients, streaming, sandbox, agent loop, server, downloader, launcher, config, history
+cargo test        # 108 tests — provider clients, streaming, sandbox, safety, agent loop, server, downloader, launcher, config, history
 cargo clippy      # clean
 cargo fmt         # rustfmt
 ```
@@ -93,4 +93,5 @@ HTTP servers (axum) — no network or real model needed.
 - [x] GGUF backend GUI wiring (auto-detect `lu-llama-server`/`llama-server`, auto-stop on exit)
 - [x] HF download UI panel (`HF_TOKEN` auth, progress bar, skip-when-cached) + model picker (`/api/tags`, `/v1/models`)
 - [x] Token streaming (Ollama NDJSON + OpenAI SSE + GUI live rendering) & GUI basics (Stop/Cancel, New Chat, tool arguments, multiline input)
+- [x] v0.4 safety & long sessions (command allow-list + destructive-command gate, JSON tool-call fallback, token/context budget, daily history rotation + zero-overwrite compaction, `O_NOFOLLOW` hardening, server per-IP rate limit + typed 400s)
 - [ ] macOS/Windows (out of scope for v0.1)

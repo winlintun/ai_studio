@@ -317,3 +317,53 @@ async fn agent_run_streaming_emits_tokens_and_step_arguments() {
         .iter()
         .any(|e| matches!(e, Finished { final_text, .. } if final_text == "done answer")));
 }
+
+// ---- v0.4: JSON-protocol tool-call fallback & context budget ---------------
+
+#[tokio::test]
+async fn agent_json_protocol_fallback_executes_tool_from_content() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "fallback-secret-99").unwrap();
+
+    // Small local model that emits a JSON tool call block in content instead of native tool_calls.
+    let mock = ScriptedMock::new(vec![
+        ChatResponse::text(
+            "I will read the file.\n```json\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"note.txt\"}}\n```",
+        ),
+        ChatResponse::text("The note contains fallback-secret-99."),
+    ]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+
+    let outcome = agent
+        .run("small-gguf", &[Message::user("read note.txt")])
+        .await
+        .expect("fallback tool call must complete");
+    assert_eq!(outcome.final_text, "The note contains fallback-secret-99.");
+    assert_eq!(outcome.steps.len(), 1);
+    assert_eq!(outcome.steps[0].tool_name, "read_file");
+    assert!(outcome.steps[0].result.contains("fallback-secret-99"));
+}
+
+#[test]
+fn trim_to_budget_preserves_system_and_summarizes_oldest_tool_outputs_first() {
+    use ai_studio_agent::agent::runner::{approximate_tokens, trim_to_budget};
+
+    let msgs = vec![
+        Message::system("stable system prompt"),
+        Message::user("first task"),
+        Message::tool_result("c1", "X".repeat(2000)),
+        Message::assistant("checked"),
+        Message::user("latest question"),
+    ];
+    assert!(approximate_tokens(&msgs) > 400);
+
+    let trimmed = trim_to_budget(&msgs, 120);
+    assert_eq!(trimmed[0].role, Role::System);
+    assert_eq!(trimmed[0].content, "stable system prompt");
+    assert_eq!(trimmed.last().unwrap().content, "latest question");
+    assert!(
+        approximate_tokens(&trimmed) <= 120,
+        "trimmed tokens {} must fit budget",
+        approximate_tokens(&trimmed)
+    );
+}

@@ -19,6 +19,8 @@ pub struct ServerConfig {
     pub models: Vec<String>,
     /// Optional bearer token; when set, requests must carry `Authorization: Bearer <key>`.
     pub api_key: Option<String>,
+    /// Optional per-IP fixed-window request quota per 60s (v0.4 item 7).
+    pub rate_limit_per_min: Option<u32>,
 }
 
 /// S-3: a non-loopback bind requires an API key — refuse to expose the
@@ -37,6 +39,9 @@ struct AppState {
     cfg: ServerConfig,
     /// P-7: bounds concurrent upstream completions.
     permits: Arc<tokio::sync::Semaphore>,
+    /// v0.4: per-IP fixed-window rate limiter `(window_start, count)`.
+    rate_limiter:
+        Arc<std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>>,
 }
 
 /// Build the server router around a provider backend.
@@ -45,12 +50,38 @@ pub fn router(provider: Arc<dyn LlmProvider>, cfg: ServerConfig) -> Router {
         provider,
         cfg,
         permits: Arc::new(tokio::sync::Semaphore::new(4)),
+        rate_limiter: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .with_state(state)
+}
+
+fn check_rate_limit(state: &AppState, client_ip: &str) -> bool {
+    let Some(limit) = state.cfg.rate_limit_per_min else {
+        return true;
+    };
+    let Ok(mut map) = state.rate_limiter.lock() else {
+        return true;
+    };
+    let now = std::time::Instant::now();
+    let window = std::time::Duration::from_secs(60);
+    // Periodically prune stale entries so memory stays bounded.
+    if map.len() > 1024 {
+        map.retain(|_, (start, _)| now.duration_since(*start) < window);
+    }
+    let entry = map.entry(client_ip.to_string()).or_insert((now, 0));
+    if now.duration_since(entry.0) >= window {
+        *entry = (now, 1);
+        true
+    } else if entry.1 < limit {
+        entry.1 += 1;
+        true
+    } else {
+        false
+    }
 }
 
 async fn health() -> Json<Value> {
@@ -284,6 +315,7 @@ fn response_to_openai(resp: &crate::provider::ChatResponse) -> Value {
 async fn chat_completions(
     State(st): State<AppState>,
     headers: axum::http::HeaderMap,
+    extensions: axum::http::Extensions,
     Json(body): Json<Value>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -295,6 +327,37 @@ async fn chat_completions(
             "authentication_error",
             "invalid or missing API key",
         );
+    }
+
+    // v0.4: per-IP rate limiting when configured.
+    let client_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+        .or_else(|| {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim().to_string())
+        })
+        .unwrap_or_else(|| "local".to_string());
+    if !check_rate_limit(&st, &client_ip) {
+        return openai_error(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "rate limit exceeded — try again shortly",
+        );
+    }
+
+    // v0.4: explicitly reject unsupported OpenAI parameters with typed 400s.
+    for unsupported in ["stream_options", "response_format"] {
+        if body.get(unsupported).is_some_and(|v| !v.is_null()) {
+            return openai_error(
+                axum::http::StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("unsupported parameter: {unsupported}"),
+            );
+        }
     }
 
     let Some(req) = convert_request(&body) else {
@@ -497,7 +560,10 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let app = router(provider, cfg);
-    axum::serve(listener, app)
-        .await
-        .map_err(std::io::Error::other)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .map_err(std::io::Error::other)
 }

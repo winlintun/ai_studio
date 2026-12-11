@@ -21,6 +21,31 @@ pub enum ToolError {
     BadArgs(String),
     #[error("command timed out after {0:?}")]
     Timeout(std::time::Duration),
+    #[error("command denied by safety policy: {0}")]
+    CommandDenied(String),
+}
+
+/// Heuristic detector for destructive shell commands (v0.4 item 6).
+pub fn is_command_destructive(command: &str) -> bool {
+    let lower = command.to_lowercase();
+    let patterns = [
+        "rm -rf",
+        "rm -fr",
+        "rm -r ",
+        "mkfs",
+        "dd if=",
+        "chmod -r",
+        "chown -r",
+        "shutdown",
+        "reboot",
+        "kill -9",
+        "> /dev/",
+        "git reset --hard",
+        "git push --force",
+        "git push -f",
+        "sudo ",
+    ];
+    patterns.iter().any(|p| lower.contains(p))
 }
 
 /// Executes agent tools inside a sandboxed workspace root.
@@ -31,6 +56,10 @@ pub struct ToolExecutor {
     pub command_timeout: std::time::Duration,
     /// Cap for `read_file` / `execute` outputs (Round 2 audit 3.3).
     pub max_output_bytes: usize,
+    /// Optional command allow-list (empty = allow any non-blocked command).
+    pub command_allowlist: Vec<String>,
+    /// When true, destructive commands are denied unless explicitly approved.
+    pub block_destructive: bool,
 }
 
 impl ToolExecutor {
@@ -39,7 +68,47 @@ impl ToolExecutor {
             root: root.into(),
             command_timeout: std::time::Duration::from_secs(30),
             max_output_bytes: 64 * 1024,
+            command_allowlist: Vec::new(),
+            block_destructive: false,
         }
+    }
+
+    /// Enforce optional command allow-list and destructive-command gate (v0.4).
+    pub fn check_command_policy(&self, command: &str) -> Result<(), ToolError> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err(ToolError::BadArgs("empty command".into()));
+        }
+        if !self.command_allowlist.is_empty() {
+            // Reject shell chaining/subshells that could smuggle a disallowed binary.
+            for meta in [";", "&&", "||", "|", "`", "$(", "\n"] {
+                if trimmed.contains(meta) {
+                    return Err(ToolError::CommandDenied(format!(
+                        "shell operator `{meta}` is not allowed when command_allowlist is active"
+                    )));
+                }
+            }
+            let first = trimmed.split_whitespace().next().unwrap_or_default();
+            let bin = std::path::Path::new(first)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(first);
+            if !self
+                .command_allowlist
+                .iter()
+                .any(|a| a == bin || a == first)
+            {
+                return Err(ToolError::CommandDenied(format!(
+                    "`{bin}` is not in command_allowlist"
+                )));
+            }
+        }
+        if self.block_destructive && is_command_destructive(trimmed) {
+            return Err(ToolError::CommandDenied(format!(
+                "destructive command blocked: `{trimmed}`"
+            )));
+        }
+        Ok(())
     }
 
     /// Tool specifications advertised to the model.
@@ -177,7 +246,14 @@ impl ToolExecutor {
                 // whole file. Bytes beyond the cap are dropped before the
                 // UTF-8 conversion, so an invalid tail cannot fail the read.
                 use tokio::io::AsyncReadExt;
-                let f = tokio::fs::File::open(&path).await?;
+                // v0.4 TOCTOU hardening: refuse symlinks swapped in after resolve().
+                let mut opts = tokio::fs::OpenOptions::new();
+                opts.read(true);
+                #[cfg(unix)]
+                {
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                let f = opts.open(&path).await?;
                 let mut raw = Vec::new();
                 f.take(self.max_output_bytes as u64 + 1)
                     .read_to_end(&mut raw)
@@ -234,6 +310,7 @@ impl ToolExecutor {
             }
             "execute" => {
                 let command = arg_str(args, "command")?;
+                self.check_command_policy(command)?;
                 let cwd = self.root.canonicalize()?;
                 let mut cmd = tokio::process::Command::new("sh");
                 cmd.arg("-c")
