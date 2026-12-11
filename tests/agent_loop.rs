@@ -1,0 +1,271 @@
+//! TDD tests for the agent loop (代理迴圈) using a scripted mock provider.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use ai_studio_agent::agent::runner::{Agent, AgentError};
+use ai_studio_agent::agent::tools::ToolExecutor;
+use ai_studio_agent::provider::{
+    ChatRequest, ChatResponse, LlmProvider, Message, ProviderError, Role, ToolCall,
+};
+use serde_json::json;
+
+/// Mock provider that replays a scripted queue of responses.
+struct ScriptedMock {
+    queue: Mutex<VecDeque<ChatResponse>>,
+    calls: Mutex<Vec<ChatRequest>>,
+}
+
+impl ScriptedMock {
+    fn new(responses: Vec<ChatResponse>) -> Self {
+        Self {
+            queue: Mutex::new(responses.into()),
+            calls: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for ScriptedMock {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        self.calls.lock().unwrap().push(req.clone());
+        self.queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| ProviderError::BadResponse("script exhausted".into()))
+    }
+}
+
+fn tool_call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+    ToolCall {
+        id: id.into(),
+        name: name.into(),
+        arguments: args,
+    }
+}
+
+#[tokio::test]
+async fn agent_completes_two_step_tool_sequence() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "payload-42").unwrap();
+
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: "checking the file".into(),
+            tool_calls: vec![tool_call(
+                "call_1",
+                "read_file",
+                json!({"path": "note.txt"}),
+            )],
+        },
+        ChatResponse {
+            content: "the payload is 42".into(),
+            tool_calls: vec![],
+        },
+    ]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+
+    let outcome = agent
+        .run("test-model", &[Message::user("what is in note.txt?")])
+        .await
+        .expect("agent run should complete");
+
+    assert_eq!(outcome.final_text, "the payload is 42");
+    assert_eq!(outcome.steps.len(), 1);
+    assert_eq!(outcome.steps[0].tool_name, "read_file");
+    assert!(outcome.steps[0].result.contains("payload-42"));
+
+    // Transcript must contain the assistant tool-call message and the tool result.
+    assert!(outcome
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Assistant && m.tool_calls.len() == 1));
+    assert!(outcome
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some("call_1")));
+    // The tool result must have been fed back to the model.
+    let mock_calls = agent.provider.calls.lock().unwrap();
+    assert!(mock_calls
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.content.contains("payload-42")));
+}
+
+#[tokio::test]
+async fn agent_reports_tool_errors_to_model_instead_of_aborting() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: "trying a bad tool".into(),
+            tool_calls: vec![tool_call("call_1", "no_such_tool", json!({}))],
+        },
+        ChatResponse {
+            content: "recovered from the error".into(),
+            tool_calls: vec![],
+        },
+    ]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+
+    let outcome = agent
+        .run("m", &[Message::user("go")])
+        .await
+        .expect("run completes");
+    assert_eq!(outcome.final_text, "recovered from the error");
+    assert!(outcome.steps[0].result.contains("[tool error]"));
+    // The error message must reach the model on the next call.
+    let calls = agent.provider.calls.lock().unwrap();
+    assert!(calls
+        .last()
+        .unwrap()
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.content.contains("[tool error]")));
+}
+
+#[tokio::test]
+async fn agent_stops_at_max_steps() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let endless: Vec<ChatResponse> = (0..10)
+        .map(|i| ChatResponse {
+            content: format!("step {i}"),
+            tool_calls: vec![tool_call(
+                &format!("call_{i}"),
+                "read_file",
+                json!({"path": "note.txt"}),
+            )],
+        })
+        .collect();
+    let mock = ScriptedMock::new(endless);
+    let mut agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+    agent.max_steps = 3;
+
+    let err = agent
+        .run("m", &[Message::user("loop forever")])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::MaxStepsExceeded(3)));
+}
+
+#[tokio::test]
+async fn agent_passes_tools_to_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = ScriptedMock::new(vec![ChatResponse::text("immediate answer")]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+
+    agent
+        .run("m", &[Message::user("hi")])
+        .await
+        .expect("run completes");
+
+    let calls = agent.provider.calls.lock().unwrap();
+    let req = calls.last().unwrap();
+    assert!(
+        !req.tools.is_empty(),
+        "tool specs must be advertised to the model"
+    );
+    assert!(req.tools.iter().any(|t| t.name == "read_file"));
+}
+
+#[tokio::test]
+async fn agent_with_events_streams_steps_and_finish() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "payload-42").unwrap();
+
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: "checking".into(),
+            tool_calls: vec![tool_call(
+                "call_1",
+                "read_file",
+                json!({"path": "note.txt"}),
+            )],
+        },
+        ChatResponse::text("done answer"),
+    ]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let outcome = agent
+        .run_with_events("m", &[Message::user("go")], &tx)
+        .await
+        .expect("run completes");
+    // The test owns the sender — drop it so the drain loop below can terminate.
+    drop(tx);
+
+    // Outcome must still be returned for history persistence.
+    assert_eq!(outcome.final_text, "done answer");
+
+    // Events: StepStarted → StepDone → Finished, in order.
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    use ai_studio_agent::agent::runner::AgentEvent::*;
+    assert!(matches!(&events[0], StepStarted { tool_name, .. } if tool_name == "read_file"));
+    assert!(matches!(&events[1], StepDone { result, .. } if result.contains("payload-42")));
+    assert!(matches!(&events[2], Finished { final_text, .. } if final_text == "done answer"));
+    assert_eq!(events.len(), 3);
+}
+
+#[tokio::test]
+async fn agent_events_survive_backpressure() {
+    // Regression (error.md 2.6): a tiny channel must not drop events.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "payload-42").unwrap();
+
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: "step 1".into(),
+            tool_calls: vec![tool_call("c1", "read_file", json!({"path": "note.txt"}))],
+        },
+        ChatResponse {
+            content: "step 2".into(),
+            tool_calls: vec![tool_call("c2", "read_file", json!({"path": "note.txt"}))],
+        },
+        ChatResponse::text("finished answer"),
+    ]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1); // backpressure!
+    let run = tokio::spawn(async move {
+        let outcome = agent
+            .run_with_events("m", &[Message::user("go")], &tx)
+            .await;
+        drop(tx); // sender closed when the run task ends
+        outcome
+    });
+
+    // Drain concurrently with the run (capacity 1 ⇒ the producer must await).
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    let outcome = run.await.expect("join").expect("run completes");
+    assert_eq!(outcome.final_text, "finished answer");
+
+    use ai_studio_agent::agent::runner::AgentEvent::*;
+    let started = events
+        .iter()
+        .filter(|e| matches!(e, StepStarted { .. }))
+        .count();
+    let done = events
+        .iter()
+        .filter(|e| matches!(e, StepDone { .. }))
+        .count();
+    let finished = events
+        .iter()
+        .filter(|e| matches!(e, Finished { .. }))
+        .count();
+    assert_eq!(started, 2, "no StepStarted may be dropped, got: {started}");
+    assert_eq!(done, 2, "no StepDone may be dropped, got: {done}");
+    assert_eq!(finished, 1, "Finished must never be dropped");
+}

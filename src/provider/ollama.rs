@@ -1,0 +1,146 @@
+//! Ollama backend (`/api/chat`).
+
+use super::{
+    next_call_id, ChatRequest, ChatResponse, LlmProvider, Message, ProviderError, ToolCall,
+};
+use serde_json::{json, Value};
+
+pub struct OllamaClient {
+    pub base_url: String,
+    http: reqwest::Client,
+}
+
+impl OllamaClient {
+    pub fn new(base_url: impl Into<String>) -> Self {
+        // Timeouts (Round 2 audit 3.5): 5s to connect, 10 min for long local
+        // generations — a hung server must not freeze the GUI forever.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(600))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            base_url: base_url.into(),
+            http,
+        }
+    }
+}
+
+fn encode_messages(messages: &[Message]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let mut v = json!({"role": m.role, "content": m.content});
+            if !m.tool_calls.is_empty() {
+                v["tool_calls"] = Value::Array(
+                    m.tool_calls
+                        .iter()
+                        .map(|tc| json!({"function": {"name": tc.name, "arguments": tc.arguments}}))
+                        .collect(),
+                );
+            }
+            if let Some(id) = &m.tool_call_id {
+                v["tool_call_id"] = json!(id);
+            }
+            v
+        })
+        .collect()
+}
+
+fn encode_tools(req: &ChatRequest) -> Option<Vec<Value>> {
+    if req.tools.is_empty() {
+        return None;
+    }
+    Some(
+        req.tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect(),
+    )
+}
+
+fn parse_tool_calls(msg: &Value) -> Vec<ToolCall> {
+    let mut out = Vec::new();
+    if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
+        for tc in tcs.iter() {
+            let func = tc.get("function").cloned().unwrap_or(Value::Null);
+            out.push(ToolCall {
+                id: tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    // B-8: globally unique fallback ids (backend omitted one).
+                    .unwrap_or_else(next_call_id),
+                name: func
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                arguments: func.get("arguments").cloned().unwrap_or_else(|| json!({})),
+            });
+        }
+    }
+    out
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for OllamaClient {
+    fn name(&self) -> &str {
+        "ollama"
+    }
+
+    async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+        let mut body = json!({
+            "model": req.model,
+            "messages": encode_messages(&req.messages),
+            "stream": false,
+        });
+        // A-4: forward sampling parameters when set.
+        if let Some(t) = req.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let Some(t) = req.top_p {
+            body["top_p"] = json!(t);
+        }
+        if let Some(m) = req.max_tokens {
+            body["num_predict"] = json!(m);
+        }
+        if !req.stop.is_empty() {
+            body["stop"] = json!(req.stop);
+        }
+        if let Some(tools) = encode_tools(req) {
+            body["tools"] = Value::Array(tools);
+        }
+
+        let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
+        let resp = self
+            .http
+            .post(url)
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        let v: Value = resp.json().await?;
+
+        let msg = v
+            .get("message")
+            .ok_or_else(|| ProviderError::BadResponse("missing `message` field".into()))?;
+        Ok(ChatResponse {
+            content: msg
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            tool_calls: parse_tool_calls(msg),
+        })
+    }
+}

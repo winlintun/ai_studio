@@ -1,0 +1,185 @@
+//! HuggingFace GGUF downloader (模型下載).
+//!
+//! Downloads `https://huggingface.co/{repo}/resolve/main/{file}` with resume
+//! support (HTTP Range) and byte-progress events. Names are validated against
+//! path traversal (Round 3 audit S-1); files are stored under a simple
+//! `models--{repo}/{file}` cache layout (NOT the hf-hub `snapshots/` layout).
+
+use std::path::PathBuf;
+
+use tokio::io::AsyncWriteExt;
+
+/// Downloader errors.
+#[derive(Debug, thiserror::Error)]
+pub enum HfError {
+    #[error("http error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("bad status: {0}")]
+    BadStatus(reqwest::StatusCode),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid repo/file name (路徑越界): {0}")]
+    BadName(String),
+    #[error("download incomplete: got {got} of {expected} bytes")]
+    Incomplete { got: u64, expected: u64 },
+}
+
+/// Progress event for a download.
+#[derive(Debug, Clone, Copy)]
+pub struct DownloadProgress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+pub struct HfDownloader {
+    /// Base URL; override for tests or HF mirrors.
+    pub base_url: String,
+    /// Where finished and partial files are stored.
+    pub cache_dir: PathBuf,
+    http: reqwest::Client,
+}
+
+impl HfDownloader {
+    /// Real HuggingFace endpoint with the default cache dir.
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            base_url: "https://huggingface.co".into(),
+            cache_dir: cache_dir.into(),
+            // Connect timeout only (Round 2 audit 3.5): a total request
+            // timeout would kill multi-GB GGUF downloads.
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
+        }
+    }
+
+    /// Override the endpoint base (tests / mirrors).
+    pub fn with_base_url(mut self, base: impl Into<String>) -> Self {
+        self.base_url = base.into();
+        self
+    }
+
+    /// Download endpoint for one repo file.
+    pub fn url_for(&self, repo: &str, file: &str) -> String {
+        format!(
+            "{}/{repo}/resolve/main/{file}",
+            self.base_url.trim_end_matches('/')
+        )
+    }
+
+    /// Local target path, hf-hub style: `models--{repo with / -> --}/{file}`.
+    pub fn target_path(&self, repo: &str, file: &str) -> PathBuf {
+        self.cache_dir
+            .join(format!("models--{}", repo.replace('/', "--")))
+            .join(file)
+    }
+
+    /// Validate a repo or file name: no absolute paths, no `..`/`.`/empty
+    /// components (Round 3 audit S-1 — path traversal).
+    fn validate_name(s: &str) -> Result<(), HfError> {
+        let bad = || HfError::BadName(s.to_string());
+        if s.is_empty() || std::path::Path::new(s).is_absolute() {
+            return Err(bad());
+        }
+        for comp in s.split(['/', '\\']) {
+            if comp.is_empty() || comp == "." || comp == ".." {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
+    /// Download a repo file with resume; sends progress to `progress`.
+    /// Returns the final local path.
+    pub async fn download(
+        &self,
+        repo: &str,
+        file: &str,
+        progress: tokio::sync::mpsc::Sender<DownloadProgress>,
+    ) -> Result<PathBuf, HfError> {
+        // S-1: names come from user/model input — never let them escape the
+        // cache directory.
+        Self::validate_name(repo)?;
+        Self::validate_name(file)?;
+        let url = self.url_for(repo, file);
+        let target = self.target_path(repo, file);
+        let partial = self.partial_path(repo, file);
+        if let Some(parent) = target.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
+        // Resume from an existing partial file, if any.
+        let existing = if partial.exists() {
+            tokio::fs::metadata(&partial).await?.len()
+        } else {
+            0
+        };
+
+        let mut request = self.http.get(&url);
+        if existing > 0 {
+            request = request.header("range", format!("bytes={existing}-"));
+        }
+        let mut resp = request.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(HfError::BadStatus(status));
+        }
+
+        let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
+        let total: Option<u64> = if resumed {
+            resp.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|cr| cr.rsplit('/').next())
+                .and_then(|t| t.parse().ok())
+        } else {
+            resp.content_length()
+        };
+
+        // Append when resuming; otherwise start over (server may have ignored the range).
+        let mut file = if resumed {
+            let f = tokio::fs::OpenOptions::new()
+                .append(true)
+                .open(&partial)
+                .await?;
+            f.set_len(existing).await?; // drop any garbage beyond the resume point
+            f
+        } else {
+            tokio::fs::File::create(&partial).await?
+        };
+
+        let mut downloaded = if resumed { existing } else { 0 };
+        while let Some(chunk) = resp.chunk().await? {
+            file.write_all(&chunk).await?;
+            downloaded += chunk.len() as u64;
+            // Progress is best-effort; a full channel must not kill the download.
+            let _ = progress.try_send(DownloadProgress { downloaded, total });
+        }
+        file.flush().await?;
+        drop(file);
+
+        // Atomic-ish completion: partial → final name.
+        tokio::fs::rename(&partial, &target).await?;
+
+        // A-7: verify the final size when the total is known — a truncated
+        // stream must never be reported as a finished download.
+        if let Some(expected) = total {
+            let got = tokio::fs::metadata(&target).await?.len();
+            if got != expected {
+                let _ = tokio::fs::remove_file(&target).await;
+                return Err(HfError::Incomplete { got, expected });
+            }
+        }
+        let _ = progress.try_send(DownloadProgress { downloaded, total });
+        Ok(target)
+    }
+
+    /// Path of the in-flight partial file for a target.
+    pub fn partial_path(&self, repo: &str, file: &str) -> PathBuf {
+        let target = self.target_path(repo, file);
+        let mut os = target.into_os_string();
+        os.push(".part");
+        PathBuf::from(os)
+    }
+}

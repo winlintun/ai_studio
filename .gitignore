@@ -1,0 +1,7 @@
+/target
+*.part
+.idea/
+.vscode/
+.agents/
+skills/
+skills-lock.json

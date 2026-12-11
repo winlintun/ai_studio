@@ -1,0 +1,427 @@
+# `ai-studio-agent` Code Review & Audit Notes — Round 2 (`error.md`)
+
+> **For Next AI Agent:** Round 1 bugs (`2.1`–`2.9`) were mostly fixed (`cargo test` = 54 passed / 0 failed, `cargo clippy --all-targets` = 0 warnings, `cargo fmt --check` = clean). This Round 2 review documents **new regressions, remaining edge-case bugs, security gaps, and performance issues** found across all 5 review axes (Correctness, Readability, Architecture, Security, Performance). **No source code was modified during this review.**
+
+---
+
+## 1. Round 1 Fix Verification Status
+
+| Round 1 Item | Status | Notes |
+|---|---|---|
+| 2.1 Test Deadlock (`tests/agent_loop.rs`) | **FIXED** | All 54 tests pass in < 1s |
+| 2.2 History Duplication & Startup Load | **PARTIALLY FIXED (New Regression — see 2.1 below)** | `from_outcome_tail` skips the new user message! |
+| 2.3 Empty `server_api_key` `Some("")` | **FIXED** | Normalized to `None` in both `app/mod.rs` and `server/mod.rs` |
+| 2.4 Symlink Escape on Non-Existent Target | **PARTIALLY FIXED (Edge Case — see 2.2 below)** | Dangling symlink still bypasses `existing.exists()` |
+| 2.5 `AppConfig.max_steps` Ignored | **FIXED** | Wired into `Agent::max_steps` |
+| 2.6 `AgentEvent::Finished` Backpressure | **FIXED** | Switched to `ev.send(event).await` + test added |
+| 2.7 Server Mode SSE Streaming | **PARTIALLY FIXED (Bug — see 2.3 below)** | Hardcoded `"index": 0` breaks multi-tool-call streams |
+| 2.8 Silent Config Save Failure | **FIXED** | Error now shown in chat status |
+| 2.9 `cargo fmt --check` | **FIXED** | Clean |
+
+---
+
+## 2. New Bugs & Security Issues Found (Round 2)
+
+### [CRITICAL / REGRESSION] 2.1 User Messages Are Never Saved to `history.jsonl`
+- **File:** `src/app/mod.rs:146-175`
+- **Problem:** `self.transcript.push(Message::user(text))` runs **before** `let input_len = messages.len();`. That means `messages` already contains the new user message at index `input_len - 1`. When `history::from_outcome_tail(run_id, input_len, &outcome.messages)` slices `&outcome.messages[input_len..]`, it skips the user's prompt completely! Only assistant/tool lines are persisted, so after restart the restored chat has no user messages.
+- **Required Fix:** Set `let input_len = messages.len() - 1;` (or capture `input_len` before pushing the new `Message::user(text)`), and add a test verifying that a turn persists `user` + `assistant` lines without duplicating previous turns.
+
+### [CRITICAL / SECURITY] 2.2 Dangling Symlink Still Escapes `ToolExecutor::resolve`
+- **File:** `src/agent/tools.rs:140-160`
+- **Problem:** `while !existing.exists()` uses `Path::exists()`, which **follows symlinks**. If a workspace contains a broken/dangling symlink (e.g., `evil.txt -> /tmp/outside_new.txt` where `/tmp/outside_new.txt` does not exist yet), `existing.exists()` returns `false`. The loop pops `evil.txt`, canonicalizes the parent directory (passes `starts_with`), and re-appends `evil.txt`. Then `std::fs::write(&path, content)` follows the dangling symlink and creates `/tmp/outside_new.txt` outside `workspace_root`.
+- **Required Fix:** Use `existing.symlink_metadata()` (which does NOT follow symlinks) to detect symlinks even when broken, resolve `read_link()` (or reject symlinks pointing outside root), and add a dangling-symlink regression test in `tests/tools_executor.rs`.
+
+### [REQUIRED / CORRECTNESS] 2.3 Server SSE Hardcodes `"index": 0` for All Tool Calls & Non-Stream Hardcodes `"finish_reason": "stop"`
+- **File:** `src/server/mod.rs:210-223, 243`
+- **Problem:**
+  1. In streaming mode (`stream: true`), `resp.tool_calls.iter().map(|tc| json!({ "index": 0, ... }))` assigns `"index": 0` to every tool call. When a model emits 2+ parallel tool calls, OpenAI SSE clients merge them into one corrupted tool call.
+  2. In non-streaming mode (line 243), `"finish_reason": "stop"` is hardcoded even when `!resp.tool_calls.is_empty()` (should be `"tool_calls"` to match the OpenAI spec and the streaming branch).
+- **Required Fix:** Use `.iter().enumerate()` and set `"index": i`, and compute `finish_reason` once for both streaming and non-streaming responses.
+
+### [REQUIRED / CORRECTNESS] 2.4 `run_counter` Resets to `0` on Restart & Restored History Does Not Populate `transcript`
+- **File:** `src/app/mod.rs:83-92, 106-137`
+- **Problem:**
+  1. `AgentApp::new()` initializes `run_counter: 0` even when history is restored, so new turns overwrite/collide with old `run_id` values (`1, 2, ...`).
+  2. `load_history_lines()` restores messages into `self.chat` visually, but leaves `self.transcript` empty (`Vec::new()`). The user sees their old chat on screen, but the LLM has zero memory of it on the next message (surprising UX mismatch).
+- **Required Fix:** Initialize `run_counter` to `stored.iter().map(|m| m.run_id).max().unwrap_or(0)`, and either clearly separate "previous session" visually or restore user/assistant turns into `self.transcript`.
+
+---
+
+## 3. Performance Issues (`效能問題`)
+
+### [HIGH / PERFORMANCE] 3.1 Busy-Loop 100% Frame Repaint While Waiting for LLM
+- **File:** `src/app/mod.rs:387-389`
+- **Problem:**
+  ```rust
+  if self.busy {
+      ui.ctx().request_repaint();
+  }
+  ```
+  While waiting 10–60s for a local GGUF/Ollama model, `egui` repaints continuously at max monitor FPS (60–144 FPS), wasting CPU/GPU resources that directly compete with local LLM inference.
+- **Required Fix:** Pass a cloned `egui::Context` into the spawned tokio task and call `ctx.request_repaint()` only when sending an `AgentEvent` (or at minimum throttle with `ui.ctx().request_repaint_after(Duration::from_millis(50))`).
+
+### [HIGH / PERFORMANCE] 3.2 Per-Frame Heap Allocations Cloning Every Chat String
+- **File:** `src/app/mod.rs:331-358`
+- **Problem:** Inside `chat_view` (runs every frame), `ui.label(text.clone())` and `egui::RichText::new(result.clone()).monospace()` clone every `String` in `self.chat` on every single frame — including large `read_file`/`execute` outputs and all restored history lines.
+- **Required Fix:** Pass `&str` directly (`text.as_str()` and `result.as_str()`).
+
+### [HIGH / PERFORMANCE] 3.3 Uncapped Tool Output & Unbounded Chat/History Memory
+- **File:** `src/agent/tools.rs:168, 224-236` and `src/app/mod.rs:106-137`
+- **Problem:**
+  1. `read_file` and `execute` have no byte cap. A 20MB file or verbose build log is loaded into RAM, duplicated across `StepLog`, `transcript`, `AgentEvent`, and `ChatLine`, and will freeze `egui` or blow out the LLM context window.
+  2. `load_history_lines()` reads the entire `history.jsonl` synchronously on startup and renders every line without pagination/tailing.
+- **Required Fix:** Truncate `read_file` / `execute` outputs beyond a configurable max (e.g., 64KB–128KB with a `[truncated]` notice), and load only the last $N$ history lines (e.g., 200) on startup.
+
+### [MEDIUM / PERFORMANCE] 3.4 Blocking `std::fs` I/O on Tokio Worker Threads
+- **Files:**
+  - `src/agent/tools.rs:168, 174, 176, 183, 189, 201` (`read_file`, `write_file`, `edit_file`, `list_dir`)
+  - `src/app/mod.rs:172-174` & `src/agent/history.rs:22-31` (opens/writes/closes `history.jsonl` once per line synchronously inside `rt.spawn`)
+  - `src/provider/hf.rs:75, 80` (`std::fs::create_dir_all`, `std::fs::metadata`)
+- **Required Fix:** Use `tokio::fs` (or `tokio::task::spawn_blocking`), and batch-append all lines for a turn in a single file open in `history.rs`.
+
+### [MEDIUM / RELIABILITY & PERFORMANCE] 3.5 No HTTP Timeouts on `reqwest::Client`
+- **Files:** `src/provider/ollama.rs:13`, `src/provider/openai.rs:17`, `src/provider/hf.rs:43`, `src/provider/gguf.rs:81`
+- **Problem:** Default `reqwest::Client::new()` has **no timeout**.
+  - A hung LAN peer or Ollama server leaves the GUI stuck in `busy = true` forever (with no Cancel button).
+  - In `src/provider/gguf.rs:80-94`, `wait_ready()` checks `deadline` only *after* `.send().await` returns; if `/health` accepts TCP and stalls, `wait_ready()` ignores `timeout` and hangs indefinitely.
+- **Required Fix:** Configure `connect_timeout` and request `timeout` on `reqwest::Client::builder()`, and wrap the `/health` request inside `wait_ready` with `tokio::time::timeout`.
+
+---
+
+## 4. Remaining Incomplete Features (From PRD & Round 1 Section 3)
+
+1. **GGUF Launcher (`src/provider/gguf.rs`):** Still not wired into `AppConfig::Backend` or `AgentApp` UI (no `.gguf` picker / `llama-server` auto-start & auto-stop on exit).
+2. **HuggingFace Downloader (`src/provider/hf.rs`):** Still not wired into GUI; no `HF_TOKEN` auth; no skip-if-exists check.
+3. **Ollama Model Picker (`/api/tags`):** Not implemented in `ollama.rs` or GUI.
+4. **True Token Streaming (SSE / NDJSON):** `LlmProvider` is still non-streaming only.
+5. **JSON-Protocol Tool-Call Fallback:** Not implemented for small local models without native function calling.
+6. **Secret Redaction & Command Safety (`src/agent/tools.rs`):** No secret redaction in tool outputs/history logs.
+7. **GUI UX:** No Cancel/Stop button, no New Chat/Clear button, no tool arguments shown in `🔧` inspector, single-line input only, no live server start/stop, no `workspace_root` validation on Apply.
+8. **Optional Security Nit (`src/server/mod.rs:53-58`):** `/v1/models` does not enforce Bearer `api_key` auth when `api_key` is set (only `/v1/chat/completions` checks it).
+
+---
+
+## Fix Log — Round 2 (修復日誌 — 2026-12-11)
+
+> Fixed by **GLM-5.3** (OpenCode agent, `opencode-go`). Round 2 audit text above is untouched; this log records the Round 2 fix session only. All behavioral fixes followed TDD (RED → GREEN → REFACTOR).
+
+### Verification after Round 2 fixes
+| Check | Status |
+|---|---|
+| `cargo test` | **PASS — 66/66** (was 55) |
+| `cargo clippy --all-targets` | PASS (0 warnings) |
+| `cargo fmt --check` | PASS |
+
+### Section 2 — Bugs & security
+- **2.1 User messages never saved** — ✅ FIXED. `send()` now uses the app convention `input_len = messages.len() - 1` (input *excluding* the just-added user prompt), so the tail persists `user + assistant + tool` lines of each turn. Guard test `from_outcome_tail_app_convention_persists_user_line_without_duplication` verifies no duplication and user-line persistence.
+- **2.2 Dangling symlink escape** — ✅ FIXED. `resolve()` rewritten to a per-component symlink-aware walk: each component is checked with `symlink_metadata()` (does NOT follow links, so dangling links are detected); every symlink — live or dangling — has its target resolved through `canon_ancestor_checked` (deepest-existing-ancestor canonicalize + containment + suffix re-append). Regression tests: dangling-escape rejected (nothing created outside), dangling-inside-root allowed.
+- **2.3 SSE `index:0` + hardcoded `finish_reason`** — ✅ FIXED. `finish_reason` computed once and shared by stream/non-stream; streamed tool calls use `.enumerate()` indices. Tests: non-stream `tool_calls` reason, parallel tool calls get `"index":0` / `"index":1`.
+- **2.4 `run_counter` reset & empty restored transcript** — ✅ FIXED. `AgentApp::new` now restores: tail-200 display lines, `transcript_from_stored()` (user/assistant turns re-enter LLM context, tool plumbing skipped), and `run_counter = max_run_id(stored)` (collision-free run ids). Pure functions unit-tested in `tests/history.rs`.
+
+### Section 3 — Performance
+- **3.1 Busy-loop repaint** — ✅ FIXED. `request_repaint()` → `request_repaint_after(50ms)` while busy (~20fps, no more max-FPS spin competing with local inference).
+- **3.2 Per-frame String clones** — ✅ FIXED. `chat_view` borrows via `as_str()` everywhere (startup restore clones are one-time and acceptable).
+- **3.3 Uncapped outputs / unbounded history render** — ✅ FIXED. `ToolExecutor.max_output_bytes` (default 64 KiB) truncates `read_file`/`execute` on a UTF-8 char boundary with a `[truncated: showed N of M bytes]` notice (tests for both); startup renders only the last 200 history lines.
+- **3.4 Blocking `std::fs` on tokio workers** — ✅ FIXED. Tool file ops now use `tokio::fs` (read/write/create_dir_all/read_dir); HF downloader uses `tokio::fs` for metadata/create_dir_all; history persistence batches all lines of a turn via new `append_batch()` (one file open). `resolve()`'s metadata calls stay sync deliberately (cheap syscalls, no data transfer).
+- **3.5 No HTTP timeouts** — ✅ FIXED. Ollama/OpenAI-compat clients: `connect_timeout(5s)` + `timeout(600s)` (long local generations still fit; hung peers no longer freeze the GUI). HF downloader: `connect_timeout(10s)` only (no total timeout — GB-scale GGUF downloads must not be killed). `wait_ready()` wraps each `/health` poll in a 500ms `tokio::time::timeout`, so a stalled-but-accepting server can no longer outlive the deadline.
+
+### Section 4 — Status
+- **Item 8 (`/v1/models` auth)** — ✅ FIXED (security nit, cheap): auth extracted to a shared `auth_ok()` helper used by *both* `/v1/models` and `/v1/chat/completions`; blank keys still count as disabled. Test: 401 without token, 200 with.
+- **Items 1–7 (GGUF wiring, HF GUI, model picker, token streaming, JSON fallback, secret redaction, GUI UX)** — **NOT fixed**; remain backlog (unchanged scope decision, Round 1).
+
+### Notes
+- `agent/mod.rs` `transcript_from_stored` restores only user/assistant text turns; tool-call/result lines are intentionally skipped in the LLM context (they need id reconstruction; display still shows them).
+- HTTP timeout values (5s/10s/600s) are hardcoded v0.1 constants; moving them into `AppConfig` is a small future improvement.
+
+---
+
+# Round 3 — Full Audit: Security / Bugs / Errors / Performance / API
+
+> Appended by **Qoder Desktop Agent** on 2026-12-11. Prior rounds are left untouched; this section only adds findings. Review-only: **no source files were modified**.
+>
+> Verification at audit time: `cargo test --all-targets` = **66/66 PASS**, `cargo clippy --all-targets` = clean, `cargo fmt --check` = clean. Findings below are real code paths, not hypothetical lint noise.
+
+## 1. Round 2 Fix-Claim Re-Verification
+
+| Round 2 claim | Reality after inspection | Verdict |
+|---|---|---|
+| 3.3 “Uncapped outputs fixed (64 KiB truncation)” | Truncation runs **after** the full file/output is already in memory (`read_to_string`, `wait_with_output`). Cap protects the model context, not RAM. | **INCOMPLETE** → see B-1 |
+| 3.4 “Blocking `std::fs` on tokio workers fixed” | Tool ops use `tokio::fs`, but `history::append_batch` / `load_all` still use `std::fs` and are called from `rt.spawn`. | **PARTIAL** → see P-6 |
+| 2.2 Symlink hardening | Walk is genuinely symlink-aware per component (`symlink_metadata`), dangling links handled, tests cover escape/allow. | Verified |
+| 2.3 SSE index / finish_reason | `enumerate()` indices + shared `finish_reason`; tests cover parallel calls. | Verified |
+| 3.1 Busy-loop repaint | `request_repaint_after(50ms)` while busy. | Verified |
+| 3.5 HTTP timeouts | Timeouts on Ollama/OpenAI/HF clients; `/health` polls wrapped in 500ms. | Verified |
+| Item 8 auth on `/v1/models` | Shared `auth_ok()` used by both endpoints. | Verified |
+| PRD Phase 2 “secret redaction in logs” marked `[x]` | There is **no** redaction anywhere in code or history persistence. | **Doc/impl mismatch** → see S-5 |
+
+## 2. Security Findings
+
+### [HIGH / LATENT] S-1 HF downloader allows path traversal / arbitrary file write
+- **File:** `src/provider/hf.rs:59-71` (`url_for`, `target_path`), used by `download` at `75-142`.
+- **Problem:** `target_path` does `cache_dir.join(format!("models--{}", repo.replace('/', "--"))).join(file)` with **no validation of `file`**. `file = "../../../../tmp/x"` escapes the cache directory, and because `Path::join` discards the base for absolute paths, `file = "/etc/foo"` writes to an absolute path outside the cache entirely. Only the process user's permissions limit the damage.
+- **Scope:** Not currently reachable from the GUI or server mode (downloader is not wired in yet), but `pub mod hf` is public API and will be wired via the GUI; treat as a real vulnerability before exposing it to model-generated repo/file names.
+- **Required Fix:** Reject absolute paths and any `..`/prefix/root components for both `repo` and `file`; reuse the containment approach from `ToolExecutor::resolve` (or canonicalize the parent and `starts_with(cache_dir)`), and refuse if the final path is outside `cache_dir`.
+
+### [HIGH / DESIGN] S-2 `execute` makes the “sandbox” non-binding
+- **File:** `src/agent/tools.rs:223-254`.
+- **Problem:** `execute` runs `sh -c <command>` with the workspace root only as **cwd**. The command can `cd /`, read/write anywhere, use the network, and inherits the full environment (API tokens, SSH agent, etc.). The path containment in `resolve()` is irrelevant once the model can call `execute`, and a prompt-injected instruction inside any file returned by `read_file` becomes arbitrary code execution on the host.
+- **Required Fix (documentation + hardening):** State plainly in README/PRD that `execute` is **not sandboxed** and the sandbox only constrains file tools. Recommended hardening: disable/allowlist `execute` by config, require confirmation for destructive commands, `env_clear()` + minimal `PATH`, and/or run under `bwrap`/`nsjail`/seccomp. At minimum remove the impression that the workspace is a security boundary.
+
+### [MEDIUM] S-3 Server mode defaults to LAN-open with no auth
+- **Files:** `src/config.rs:57-59` (`server_bind = "0.0.0.0:8080"`, `server_api_key = None`), `src/main.rs:43-59`.
+- **Problem:** Enabling server mode without a key binds all interfaces and exposes the local model (and your machine as an inference proxy) to every host on the LAN; HTTP is plaintext, so a configured bearer key is sniffable. README warns in prose, but the code enforces nothing.
+- **Required Fix:** Refuse non-loopback `server_bind` when `server_api_key` is empty (or require an explicit “I understand” opt-in / one-click generated key), surface the effective bind in the GUI, and recommend TLS termination (reverse proxy) in docs.
+
+### [MEDIUM] S-4 Auth comparison + secret storage
+- **Files:** `src/server/mod.rs:62-71`, `src/config.rs:85-92`, `src/app/mod.rs:294-313`.
+- **Problem:** (1) Bearer tokens are compared with `==` (not constant-time) after `format!`, so token comparison is timing-variable. (2) `server_api_key` and backend `api_key` are written in plaintext TOML via `std::fs::write`, which creates the file with umask-default perms (typically `0644`) — readable by other local users. (3) Both keys are displayed unmasked in egui text fields.
+- **Required Fix:** Use a constant-time compare (`subtle`/`constant_time_eq`) on the token; create config/history files with `OpenOptionsExt::mode(0o600)` (and fix existing perms on save); use `TextEdit::password(true)` for key fields.
+
+### [MEDIUM] S-5 No secret redaction; tool output & env end up in plaintext history
+- **Files:** `src/agent/tools.rs:223-254`, `src/agent/history.rs:22-31,102-115`, PRD Phase 2 claim.
+- **Problem:** `execute` output (e.g. `env`, `cat ~/.ssh/id_rsa`, tokens echoed by build tools) and `read_file` contents are persisted verbatim to `~/.local/share/ai-studio-agent/history.jsonl` with default perms, and are shown in the UI. The PRD marks “secret redaction in logs” as done; it is not implemented.
+- **Required Fix:** Implement a redaction pass for common patterns (`*_TOKEN`, `*_KEY`, `Authorization:`, PEM blocks, `sk-…`) before persisting/displaying, chmod history to `0600`, and document that history contains raw tool output. Either implement or un-check the PRD item.
+
+### [LOW] S-6 Server-side info leakage
+- **Files:** `src/server/mod.rs:49-51` (`/health` unauthenticated), `202-212` and `268-273` (error bodies).
+- **Problem:** Provider errors are returned verbatim (`backend error: {e}`), which can include upstream URLs, model names, and transport details. 401/400 responses are plain text rather than an OpenAI-shaped error, which also confuses SDKs (see A-2).
+- **Required Fix:** Return generic messages to remote clients (log details locally), and shape errors as `{"error":{"message":…,"type":…}}`.
+
+### [LOW] S-7 Resolve→write TOCTOU window
+- **File:** `src/agent/tools.rs:145-168` (resolve) vs `179-186` (`create_dir_all` + `write`).
+- **Problem:** Containment is checked during `resolve`; a symlink swapped in by another local process between resolution and write is followed. Low likelihood (local multi-user attacker), but the promise is a sandbox.
+- **Required Fix:** Prefer `openat`/`O_NOFOLLOW`-style component-safe opens (e.g. `cap-std`) or re-verify with `symlink_metadata` immediately before mutating.
+
+### [LOW] S-8 Server key changes require a full restart
+- **Files:** `src/main.rs:43-59` (server starts once at launch), `src/app/mod.rs:247-278` (Apply does not restart it).
+- **Problem:** A user who removes/rotates the server API key in Settings and clicks Apply still has the old key (or no key) enforced until restart — a security-relevant surprise. The README note “starts on next launch” mitigates but the GUI does not warn at Apply time.
+- **Required Fix:** Restart the server task on Apply (abort + rebind) or show an explicit “restart required” status.
+
+## 3. Bugs / Correctness
+
+### [HIGH] B-1 Truncation happens after full memory load (OOM / DoS)
+- **Files:** `src/agent/tools.rs:176` (`read_to_string`), `192` (`edit_file` full read), `235` (`wait_with_output`), `249`/`177` (post-hoc truncate).
+- **Problem:** `max_output_bytes` only trims the final `String`. `read_file` loads the entire file into RAM first; `execute` uses `Command::output`-style capture that buffers **all** stdout/stderr before returning. A 5 GB file or `yes | head -c 10000000000`-style command exhausts memory and can OOM-kill the GUI. The Round 2 “uncapped output” fix protected the context window, not the process.
+- **Required Fix:** For `read_file`, read at most `max_output_bytes + 1` bytes (e.g. `File::take`). For `execute`, stream stdout/stderr and stop/terminate once the cap is exceeded (or redirect to a temp file and read the first N bytes), rather than buffering unboundedly.
+
+### [HIGH] B-2 One corrupt history line discards the entire history
+- **Files:** `src/agent/history.rs:34-49` (`load_all` returns `Err` on the first bad line), `src/app/mod.rs:85` (`unwrap_or_default()`).
+- **Problem:** `append_batch`/`append` are not crash-atomic, so a power loss can leave a truncated last line. On next start `serde_json::from_str` fails, `load_all` returns `Err`, and `AgentApp::new` silently replaces **all** stored history with an empty vector — display and LLM context both vanish.
+- **Required Fix:** Parse line-by-line and skip malformed lines (count and surface them), optionally rewriting the file without them. Add a regression test with a junk/truncated line in the middle and at EOF.
+
+### [MEDIUM] B-3 History write failures are swallowed
+- **File:** `src/app/mod.rs:184-185` (`let _ = history::append_batch(...)`).
+- **Problem:** Disk-full, permission, or path errors after a successful agent run are discarded; the user gets no warning and the turn silently disappears on restart. Round 2 fixed this for config saves (2.8) but not for history.
+- **Required Fix:** Send a `Status`/warning event (or append a system `ChatLine`) on persistence failure, mirroring the config-save path.
+
+### [MEDIUM] B-4 Tool results lose `tool_name` and `tool_call_id` on persistence
+- **File:** `src/agent/history.rs:120-148` (tool branch at `128-137`).
+- **Problem:** `from_message` stores role `tool` with `tool_name: None` and `tool_call_id: None` even though `Message.tool_call_id` is populated. After restart, `history_chat_lines` therefore renders every tool result as `"tool-result"` (`src/app/mod.rs:134-141`), and the call linkage is lost. `StoredMessage.tool_call_id` is effectively dead for tool lines.
+- **Required Fix:** Persist `msg.tool_call_id`; add the tool name to `Message`/`StepLog` → stored line, or resolve it by matching the preceding `assistant-tool-call` id. Add a round-trip test asserting `tool_name`/`tool_call_id` survive.
+
+### [MEDIUM] B-5 Non-atomic writes can corrupt workspace files, config, and history
+- **Files:** `src/agent/tools.rs:185,198` (`tokio::fs::write` truncates in place), `src/config.rs:90`, `src/agent/history.rs:25-30,107-114`.
+- **Problem:** `write_file`/`edit_file` truncate the destination before writing; a crash/power loss leaves a zero/partial file and destroys the user's source. Config and history have the same failure mode, and corrupt config/history feeds B-2 and `main.rs:25` defaults.
+- **Required Fix:** Write to a sibling temp file, `flush`/`sync_all`, then `rename` over the target. For history, `sync_all` the append handle before reporting success.
+
+### [MEDIUM] B-6 Failed runs desynchronize live transcript and persistence
+- **File:** `src/app/mod.rs:149-196` (push user before spawn), `231-234` (failure handling).
+- **Problem:** The user message is pushed into `self.transcript` before the run. On `AgentEvent::Failed` (provider down, max-steps), nothing is rolled back and nothing is persisted. The live transcript keeps the failed user turn, so a retry appends a **second** identical user message, while a restart shows neither the failed prompt nor any tool steps (they were only shown live).
+- **Required Fix:** Roll back the pushed user message on failure (or mark the turn failed and persist a `system`/status line), and make live state match what is persisted.
+
+### [MEDIUM] B-7 Timeout kills only `sh`, not its descendants
+- **Files:** `src/agent/tools.rs:226-235`, `src/provider/gguf.rs:72-77` (same pattern).
+- **Problem:** `kill_on_drop`/`start_kill` signal the immediate child only. `sh -c "long_job &"`, pipelines, or commands that fork leave orphaned processes running after timeout / app exit, holding ports or CPU.
+- **Required Fix:** Spawn in its own process group (`CommandExt::process_group(0)` / `setsid`) and kill the whole group (`kill(-pid)`), or use `libc::killpg`; wait for reaping.
+
+### [MEDIUM] B-8 Duplicate tool-call ids across steps
+- **Files:** `src/provider/ollama.rs:79`, `src/provider/openai.rs:97`, `src/server/mod.rs:123` (fallback `call_{i}`).
+- **Problem:** When the backend omits ids (common with Ollama/small local models), every model round-trip restarts the counter at `call_0`. The transcript then contains multiple assistant messages and tool results sharing `call_0`; strict OpenAI-compatible servers and some models reject or mis-associate duplicated ids.
+- **Required Fix:** Include the step number or a global atomic counter in generated ids (e.g. `call_s{step}_{i}`), and add a two-round tool-loop test asserting id uniqueness.
+
+### [MEDIUM] B-9 `list_dir` output is uncapped
+- **File:** `src/agent/tools.rs:206-222`.
+- **Problem:** Unlike `read_file`/`execute`, directory listings are never truncated. A workspace root like `~` or a `node_modules` tree returns thousands of names in one tool result, flooding the context and the UI.
+- **Required Fix:** Apply `truncate_output` (and optionally a max entry count) to `list_dir` as well.
+
+### [LOW] B-10 History restore can start mid-turn
+- **File:** `src/app/mod.rs:85-90` (drop first `len-200` **lines**).
+- **Problem:** Trimming by raw line count can cut between a user prompt and its assistant/tool lines, restoring a conversation that starts with an orphan assistant/tool turn. Restored tool lines also always render `(step 0)` (`115-147`), since step is not persisted.
+- **Required Fix:** Trim on `run_id` boundaries (keep whole runs), and persist/restore the step index.
+
+### [LOW] B-11 No workspace-root validation on Apply
+- **File:** `src/app/mod.rs:247-278`.
+- **Problem:** An empty string or non-existent root is accepted; `resolve()` then fails `canonicalize()` on every tool call, so the agent reports `io error` for all work. (Round 2 backlog item 7; still open.)
+- **Required Fix:** On Apply, canonicalize and require `is_dir()`; show an inline error and refuse to apply otherwise.
+
+### [LOW] B-12 Background-task panics are invisible
+- **File:** `src/app/mod.rs:176` (spawned `JoinHandle` dropped).
+- **Problem:** If the agent task panics (e.g. an unexpected `unwrap`), the event channel simply disconnects; `drain_events` sets `busy = false` with no message. The user sees “idle” and no answer.
+- **Required Fix:** Keep the `JoinHandle` and observe it, or wrap the task body and send `AgentEvent::Failed` on panic (with `catch_unwind`/`JoinError`).
+
+### [LOW] B-13 Panicking `unwrap`s in server paths
+- **File:** `src/server/mod.rs:281-288` (`SystemTime::duration_since(...).unwrap()`), `255-258` (response builder `.unwrap()`).
+- **Problem:** The response-builder unwrap is practically safe (static headers); the clock unwrap panics if the system clock is before the Unix epoch (container/clock misconfig). A panic in a handler aborts the connection/task.
+- **Required Fix:** Use `unwrap_or_default()`/`map` for the duration, and return a 500 on builder failure instead of panicking.
+
+### [LOW] B-14 Concurrent turns can interleave history writes
+- **File:** `src/app/mod.rs:180-195`.
+- **Problem:** `Finished` is sent to the UI (`send().await`) **before** `append_batch` runs. The UI can flip `busy=false` and accept the next prompt while the previous turn's multi-line write is still in progress, so two tasks append to the same file concurrently; lines from different turns can interleave.
+- **Required Fix:** Persist before emitting `Finished` (or hold a write mutex / single writer task), so history is ordered by turn id.
+
+## 4. Performance Findings
+
+### [HIGH] P-1 Whole-file / whole-output buffering (same root cause as B-1)
+- **Files:** `src/agent/tools.rs:176,192,235`.
+- Memory and latency scale with file/output size, not with the 64 KiB cap. Fix with bounded reads/streaming (see B-1).
+
+### [HIGH] P-2 Full transcript cloned per step and per turn (O(n²))
+- **Files:** `src/agent/runner.rs:108` (`messages.to_vec()`), `111-117` (`transcript.clone()` inside `ChatRequest` **every step**), `src/app/mod.rs:167` (`messages.extend(self.transcript.clone())`).
+- **Problem:** With `max_steps=8` and tool outputs of up to 64 KiB, a long session re-allocates/copies the entire conversation 8+ times per user turn; memory churn and cache pressure compete with local inference.
+- **Required Fix:** Build each request by reference (e.g. `ChatRequest` borrowing `&[Message]`, or `Arc<[Message]>`/persistent vector), and avoid the per-turn clone. At minimum, only clone the delta and use `std::mem::take` where ownership transfers.
+
+### [MEDIUM] P-3 No context/token budget; transcript grows without bound
+- **Files:** `src/agent/runner.rs:107-176`, `src/app/mod.rs:224-227`.
+- **Problem:** Every prior turn (including large tool outputs) is sent on every step, with no trimming, summarization, or token estimate. Local 4k–8k-context models will truncate or error mid-task; request size and latency grow linearly with session age.
+- **Required Fix:** Track an approximate token budget; drop/summarize oldest tool outputs first, then oldest turns; cap per-tool-result bytes kept in LLM context (the 64 KiB cap is still far above typical context).
+
+### [MEDIUM] P-4 `history.jsonl` grows unbounded and is fully read at startup
+- **Files:** `src/agent/history.rs:34-49`; `src/app/mod.rs:85-89`.
+- **Problem:** The file is never rotated/pruned; `load_all` reads and parses the entire file synchronously on the UI thread at launch, then discards all but the last 200 lines. Years of use → slow startup and a large transient allocation.
+- **Required Fix:** Read only the tail (seek near EOF, scan back N lines) or rotate to `history.<date>.jsonl`; do the I/O off the UI thread.
+
+### [LOW] P-5 Per-frame allocations in the chat view
+- **File:** `src/app/mod.rs:358-363` (`format!("🔧 {name} (step {step})")` for every tool line, every frame).
+- **Problem:** Called for each rendered tool line at 20–60 fps; small but avoidable.
+- **Required Fix:** Cache the header string in `ChatLine::Tool` at creation time.
+
+### [LOW] P-6 Blocking `std::fs` inside the async runtime (Round 2 partial)
+- **Files:** `src/agent/history.rs:22-31,102-115` (std::fs), called from `src/app/mod.rs:176-195` (`rt.spawn`); `src/provider/hf.rs:89` (`partial.exists()` sync).
+- **Problem:** Multi-line history appends and full-history loads are blocking syscalls on tokio worker threads; batching reduced the syscall count but not the blocking nature.
+- **Required Fix:** Make history async (`tokio::fs`) or run persistence on `spawn_blocking`; a dedicated single writer task also fixes B-14.
+
+### [LOW] P-7 Server has no rate/concurrency limits
+- **Files:** `src/server/mod.rs:292-302`, clients `src/provider/*` (600s timeout).
+- **Problem:** Any LAN client can open many completions concurrently; each spawns an upstream request to the (usually single-threaded) local model and can hold it for up to 10 minutes. No per-IP limit, queue, or backpressure.
+- **Required Fix:** Add a semaphore/queue for upstream calls, request deadlines, and optionally per-IP rate limiting.
+
+## 5. API Compatibility (server mode)
+
+### [HIGH] A-1 Multi-part `content` arrays are silently dropped
+- **File:** `src/server/mod.rs:104-108`.
+- **Problem:** OpenAI clients may send `content: [{"type":"text","text":"..."}]` (vision/multi-part). `as_str()` returns `None` → `unwrap_or_default()` → **empty string**, so the model receives a blank message with no error.
+- **Required Fix:** Handle arrays by concatenating text parts (and reject unsupported part types with a clear 400), or return a 400 for non-string content rather than silently emptying it.
+
+### [MEDIUM] A-2 Error responses are not OpenAI-shaped
+- **File:** `src/server/mod.rs:202-212, 268-273`.
+- **Problem:** Errors are plain text with statuses 400/401/502. OpenAI SDKs and gateways expect `{"error":{"message":…,"type":…,"code":…}}`; upstream provider failures should map to 5xx with that envelope. Plain-text 401 also lacks `WWW-Authenticate`.
+- **Required Fix:** Return the OpenAI error envelope for all failures; add `WWW-Authenticate: Bearer` on 401.
+
+### [MEDIUM] A-3 “Streaming” returns one chunk, not a token stream
+- **File:** `src/server/mod.rs:223-259`.
+- **Problem:** The provider is non-streaming, so the SSE response contains the **entire** completion in a single `delta`, with `finish_reason` in the same chunk, then `[DONE]`. Chunks omit `model` and `created`; no `Cache-Control: no-cache` / `X-Accel-Buffering: no` (proxies may buffer). Clients tolerate it, but it is not incremental streaming as advertised in the README/PRD.
+- **Required Fix:** If token streaming is in scope, add provider streaming and emit incremental deltas with `finish_reason: null` until the final empty-delta chunk; otherwise document that server mode is buffered, and add the missing metadata/headers.
+
+### [MEDIUM] A-4 Request parameters are silently ignored
+- **File:** `src/server/mod.rs:93-171` (`convert_request`).
+- **Problem:** `temperature`, `top_p`, `max_tokens`, `stop`, `tool_choice`, `response_format`, `stream_options`, `seed`, etc. are not parsed or forwarded. Callers get default sampling and no usage data, which is a behavioral compatibility gap.
+- **Required Fix:** Parse and forward the common fields to providers (or reject unknown-but-requested features explicitly); at minimum honor `max_tokens`/`stop`.
+
+### [MEDIUM] A-5 Model names are not validated; model list is minimal
+- **Files:** `src/server/mod.rs:194-215`, `73-90`.
+- **Problem:** Any `model` string is forwarded to the backend (ignoring `ServerConfig.models`), so clients may believe a nonexistent model is served; `/v1/models` entries lack `created`/`owned_by`/`root` fields some clients expect.
+- **Required Fix:** Return 404/400 for unknown models when a list is configured, and fill the standard model object fields.
+
+### [LOW] A-6 Legacy role and empty-message handling
+- **File:** `src/server/mod.rs:97-103`.
+- **Problem:** Role `"function"` (legacy tool role) → `None` → 400; empty `messages` array is accepted and sent to the backend. Non-stream responses echo `model`, streamed ones do not.
+- **Required Fix:** Map `"function"` to `Role::Tool` (or return a typed error), reject empty conversations with 400, and include `model` in streamed chunks.
+
+### [LOW] A-7 HF cache layout does not actually mimic hf-hub
+- **File:** `src/provider/hf.rs:5,67-71`.
+- **Problem:** The module docstring claims hf-hub-compatible cache naming so existing caches are reused, but real hf-hub uses `models--org--repo/snapshots/<commit>/<file>` plus `refs/`; writing directly to `models--org--repo/<file>` will not be discovered by `hf-hub`-based tooling and does not “reuse existing caches.”
+- **Required Fix:** Either implement the `snapshots/<sha>` + `refs/main` layout or correct the documentation. Also add checksum/size verification after download (currently a truncated/corrupt file is simply renamed into place, `hf.rs:129-141`).
+
+## 6. Test Gaps (suggested additions)
+
+- HF downloader: `file` with `..` and absolute path are rejected (would have caught S-1).
+- History: one malformed/truncated line does not wipe the rest (B-2/B-5).
+- History: `tool_name` + `tool_call_id` survive a persist→restore round-trip (B-4).
+- Tools: oversized `read_file`/`execute` do not allocate the full input (B-1) — e.g. cap at the reader, assert peak behavior via a huge sparse/large file is skipped fast.
+- Execute: timed-out command with a child (`sh -c 'sleep 60 & wait'`) leaves no orphan (B-7).
+- Server: `content` array handling and OpenAI-shaped error envelope (A-1/A-2).
+- Server: unknown model rejected (A-5).
+- Concurrency: two turns racing persistence produce ordered, non-interleaved history (B-14).
+- GUI: at least a headless smoke test of restore → send → persist (currently untested; all UI logic untested).
+
+## 7. Suggested Fix Order
+
+1. **S-1** (path traversal) and **B-1** (unbounded memory) — both are exploitable crash/data-loss vectors.
+2. **B-2 + B-5** (history/config corruption and permanent history loss).
+3. **S-2 documentation/hardening** — stop calling the workspace a security sandbox while `execute` is unrestricted.
+4. **A-1** (silent content loss) and **A-2** (error envelope) for usable server mode.
+5. **S-3 + S-4** (default-open LAN bind, token compare/storage).
+6. **B-3/B-4/B-6/B-7** (persistence fidelity and process cleanup).
+7. **P-2/P-3/P-4** (context budget and clone churn) before long sessions are used seriously.
+8. Remaining LOW items and test gaps.
+
+*End of Round 3 audit — Qoder Desktop Agent.*
+
+---
+
+## Fix Log — Round 3 (修復日誌 — 2026-12-11)
+
+> Fixed by **GLM-5.3** (OpenCode agent, `opencode-go`). Round 3 audit text above is untouched. Behavioral fixes followed TDD (RED → GREEN → REFACTOR). Verification after fixes: **`cargo test` = 91/91 PASS** (was 66), `cargo clippy --all-targets` = 0 warnings, `cargo fmt --check` = clean.
+
+### Section 2 — Security
+- **S-1 HF path traversal** — ✅ FIXED. `HfDownloader::validate_name` rejects empty/absolute/`..`/`.` components for both `repo` and `file` before any I/O (`HfError::BadName`); tests cover traversal file, absolute file, traversal repo.
+- **S-2 `execute` is not a sandbox** — ✅ DOCUMENTED + HARDENED. README security section rewritten honestly (file tools sandboxed; `execute` NOT). Hardening applied: `env_clear()` + minimal `PATH`/`HOME`, process-group kill on timeout, output caps. Command allow-list remains backlog.
+- **S-3 LAN-open default** — ✅ FIXED. New `server::bind_allowed(bind, key)` guard: **main.rs refuses to start server mode on a non-loopback bind without a key**; GUI Apply shows an explicit warning; `bind` surfaced in Settings.
+- **S-4 token compare / storage / UI** — ✅ FIXED. `constant_time_eq` for Bearer checks; config + history files created with `0o600` (tests assert perms); config writes are atomic; key fields use `TextEdit::password(true)`.
+- **S-5 secret redaction** — ✅ FIXED (persistence layer). `history::redact_secrets` redacts env-style `*_TOKEN/_KEY/_SECRET/PASSWORD` values, `Bearer …`, `sk-…` keys, and PEM private-key blocks before anything is written to disk; history chmod 600; test asserts raw values never reach disk. PRD wording updated (persistence-layer redaction). Live in-GUI results are intentionally unredacted (the agent needs real content).
+- **S-6 info leakage** — ✅ FIXED. Upstream provider errors log locally (`eprintln!`) and return a generic OpenAI-shaped message to clients.
+- **S-7 resolve→write TOCTOU** — **NOT FIXED** (documented limitation). Component-safe `openat`/`cap-std` is a real dependency/architecture change; README states the trust model. Backlog.
+- **S-8 server restart on key change** — ✅ MITIGATED. GUI tracks the running server settings and shows an explicit “restart required” status on change (in-process restart of the bound listener is backlog).
+
+### Section 3 — Bugs
+- **B-1 whole-output buffering** — ✅ FIXED. `read_file` reads at most `cap+1` bytes (`AsyncReadExt::take`) — an invalid-UTF-8 tail beyond the cap no longer fails the read (test). `execute` uses concurrent bounded pipe reads with drain-and-discard after the cap so the child never blocks and memory stays O(cap) (tests: 2 MB stream capped fast; orphan killed).
+- **B-2 corrupt line wipes history** — ✅ FIXED. `load_all`/`load_tail` parse leniently — malformed/torn lines are skipped (test: junk middle line keeps both neighbors).
+- **B-3 history write failures swallowed** — ✅ FIXED. Bridge worker surfaces persistence failures as `AgentEvent::Notice` → visible ⚠ status line.
+- **B-4 tool linkage lost** — ✅ FIXED. `from_outcome_tail` persists `tool_call_id` and resolves `tool_name` from the preceding assistant tool-call (round-trip test).
+- **B-5 non-atomic writes** — ✅ FIXED for workspace `write_file`/`edit_file` (`write_atomic`: temp + fsync + rename) and config (same). History appends fsync per batch. `edit_file` still reads whole files (needed for match counting) — documented.
+- **B-6 failed runs desync** — ✅ FIXED. On `Failed`, the trailing user message is rolled back from the live transcript so a retry doesn't duplicate it.
+- **B-7 timeout kills only `sh`** — ✅ FIXED. `execute` spawns with `process_group(0)` and kills the group (`libc::killpg`); orphan test (`sleep 61 & wait`) asserts no survivor. `GgufLauncher::stop` still kills only the direct child (launcher-managed process; noted).
+- **B-8 duplicate `call_0` ids** — ✅ FIXED. `provider::next_call_id()` global atomic counter used by Ollama/OpenAI/server fallbacks; uniqueness tests for both providers.
+- **B-9 `list_dir` uncapped** — ✅ FIXED (test).
+- **B-10 restore starts mid-turn** — ✅ PARTIAL. Tail-200 is taken by line count but now trimmed to the next `run_id`/user boundary so the restored conversation starts at a complete turn; step numbers still render as “restored” instead of original indexes (persisting steps is backlog).
+- **B-11 no workspace-root validation** — ✅ FIXED. Apply canonicalizes and requires `is_dir()`, otherwise refuses with an inline error and applies nothing.
+- **B-12 background panics invisible** — ✅ FIXED. The bridge observes the run `JoinHandle`; a panicked agent task surfaces as `Failed(“agent task panicked: …”)` instead of a silent disconnect.
+- **B-13 panicking unwraps in server** — ✅ FIXED. `duration_since(...).unwrap_or_default()`; SSE response builder failure returns 500 instead of panicking.
+- **B-14 interleaved history writes** — ✅ FIXED. The bridge holds `Finished` until after persistence completes (persistence runs in `spawn_blocking`), so the UI cannot accept the next turn while the previous one is still being written — writes are strictly ordered by turn; plus per-batch single file open.
+
+### Section 4 — Performance
+- **P-1** — ✅ same fix as B-1.
+- **P-2 transcript clones per step** — **NOT FIXED** (accepted v0.1 limitation). Sessions are bounded by the 64 KiB per-tool cap; a borrow-based `ChatRequest` is an interface-wide refactor — backlog.
+- **P-3 token budget** — **NOT FIXED** (backlog; same rationale).
+- **P-4 history growth** — ✅ PARTIAL. `load_tail` reads only the last 256 KiB at startup; rotation/compaction backlog.
+- **P-5 per-frame header formatting** — ✅ FIXED. Header string cached in `ChatLine::Tool` at creation.
+- **P-6 blocking fs on runtime** — ✅ FIXED. History persistence runs via `spawn_blocking`; tool I/O is `tokio::fs`; HF uses `tokio::fs`.
+- **P-7 no concurrency limits** — ✅ PARTIAL. Semaphore (4 permits) bounds concurrent upstream completions; per-IP rate limiting backlog.
+
+### Section 5 — API compatibility
+- **A-1 content arrays** — ✅ FIXED. Text parts concatenated; unsupported part types (e.g. `image_url`) and non-string content reject with 400 — never silently emptied (tests).
+- **A-2 error envelope** — ✅ FIXED. All failures return `{"error":{"message","type"}}`; 401 adds `WWW-Authenticate: Bearer` (tests).
+- **A-3 one-chunk “streaming”** — ✅ MITIGATED + DOCUMENTED. Chunks now carry `model`/`created`; `Cache-Control: no-cache` and `X-Accel-Buffering: no` headers added; README states server mode is buffered until provider token streaming lands (backlog).
+- **A-4 ignored params** — ✅ FIXED. `temperature`, `top_p`, `max_tokens` (→ Ollama `num_predict`), `stop` parsed by the server and forwarded by both clients (tests).
+- **A-5 model validation** — ✅ FIXED. Non-empty configured model lists now reject unknown models with an OpenAI-shaped 404; `/v1/models` entries carry `created`/`owned_by`/`root`. **Default config is now an empty list = accept-any** (tests updated accordingly).
+- **A-6 legacy role / empty messages** — ✅ FIXED. `"function"` maps to a tool result keyed by `name`; empty conversations → 400; chunks echo `model` (tests).
+- **A-7 HF cache layout claim** — ✅ FIXED. Docstring corrected (simple `models--{repo}/{file}`, NOT hf-hub `snapshots/`); final size is verified against the announced total (`HfError::Incomplete`, file removed on mismatch). Checksum (sha256) verification backlog.
+
+### Test gaps from Section 6 — added
+S-1 traversal (3), B-1 (2), B-7 orphan (1), B-2 (1), B-4 (1), A-1 (2), A-2 (1), A-4 (1+2 provider encoding), A-5 (2), A-6 (1), A-3 headers (1), perms (2), B-9 (1) — **+25 tests**.
+
+### Deliberately remaining backlog (unchanged scope)
+S-7 (TOCTOU/cap-std), P-2/P-3 (context budget & clone churn), true token streaming, per-IP rate limits, history rotation, command allow-list, GGUF/HF GUI wiring, model picker, JSON tool-call fallback, GUI cancel/new-chat/multiline.
+
+*End of Round 3 fix log — GLM-5.3.*

@@ -1,0 +1,314 @@
+//! Chat history persistence (對話歷史) — JSONL files, one message per line.
+//!
+//! Follows the zero-overwrite rule: only appends to history files.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::provider::Message;
+
+/// One stored line.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredMessage {
+    pub run_id: u64,
+    pub role: String,
+    pub content: String,
+    pub tool_name: Option<String>,
+    pub tool_call_id: Option<String>,
+}
+
+/// Append one message to the JSONL history file (create if missing).
+/// Secrets are redacted before anything reaches disk (Round 3 audit S-5),
+/// and the file is created owner-only (S-4).
+pub fn append(path: impl AsRef<Path>, msg: &StoredMessage) -> Result<(), HistoryError> {
+    use std::io::Write;
+    let line = serde_json::to_string(&redact_message(msg))?;
+    let mut file = open_history_append(path)?;
+    writeln!(file, "{line}")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Open (or create) the history file for appending with 0600 perms (S-4).
+fn open_history_append(path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+/// Redact common secret patterns in a message before persistence (S-5).
+fn redact_message(msg: &StoredMessage) -> StoredMessage {
+    let mut m = msg.clone();
+    m.content = redact_secrets(&m.content);
+    m
+}
+
+/// Load all messages from a JSONL history file (missing file → empty).
+/// Malformed lines are skipped, never fatal (Round 3 audit B-2) — one torn
+/// line must not wipe the whole conversation.
+pub fn load_all(path: impl AsRef<Path>) -> Result<Vec<StoredMessage>, HistoryError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(parse_lines_lenient(&text, usize::MAX))
+}
+
+/// Load only the last `max_lines` messages without parsing the whole file
+/// (Round 3 audit P-4). Malformed lines are skipped.
+pub fn load_tail(
+    path: impl AsRef<Path>,
+    max_lines: usize,
+) -> Result<Vec<StoredMessage>, HistoryError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let size = file.metadata()?.len();
+    // Read at most the last 256 KiB — enough for well over 200 lines.
+    let cap = 256 * 1024u64;
+    let start = size.saturating_sub(cap);
+    file.seek(SeekFrom::Start(start))?;
+    let mut raw = String::new();
+    file.take(cap).read_to_string(&mut raw)?;
+    // The first line may be cut mid-line (we jumped into the middle).
+    let text = if start > 0 {
+        match raw.find('\n') {
+            Some(nl) => raw[nl + 1..].to_string(),
+            None => String::new(),
+        }
+    } else {
+        raw
+    };
+    Ok(parse_lines_lenient(&text, max_lines))
+}
+
+/// Parse JSONL lines leniently: skip blanks and malformed lines (B-2).
+fn parse_lines_lenient(text: &str, max_lines: usize) -> Vec<StoredMessage> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str(line) {
+            Ok(m) => out.push(m),
+            Err(_) => continue, // torn/corrupt line — skip, keep the rest
+        }
+        if max_lines != usize::MAX && out.len() > max_lines {
+            out.remove(0);
+        }
+    }
+    out
+}
+
+/// Persist helper for one agent run (error.md 2.2).
+///
+/// `messages` is the full expanded transcript returned by the agent loop;
+/// `input_len` is how many messages were sent *into* the run (system prompt +
+/// prior transcript). Only the NEW messages after `input_len` become history
+/// lines — this keeps each turn O(new) instead of re-writing the whole
+/// conversation every turn.
+pub fn from_outcome_tail(
+    run_id: u64,
+    input_len: usize,
+    messages: &[Message],
+) -> Vec<StoredMessage> {
+    use crate::provider::Role;
+    if input_len >= messages.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    // B-4: map tool-call id → name from assistant messages so tool result
+    // lines keep their linkage after a restart.
+    let mut tool_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for msg in &messages[input_len..] {
+        for tc in &msg.tool_calls {
+            tool_names.insert(tc.id.clone(), tc.name.clone());
+        }
+    }
+    for msg in &messages[input_len..] {
+        // The system prompt is conversation plumbing, not history.
+        if msg.role == Role::System {
+            continue;
+        }
+        if msg.role == Role::Tool {
+            // B-4: persist the tool-call id and resolve the tool name.
+            out.push(StoredMessage {
+                run_id,
+                role: "tool".into(),
+                content: msg.content.clone(),
+                tool_name: msg
+                    .tool_call_id
+                    .as_ref()
+                    .and_then(|id| tool_names.get(id).cloned()),
+                tool_call_id: msg.tool_call_id.clone(),
+            });
+            continue;
+        }
+        out.extend(from_message(run_id, msg));
+    }
+    out
+}
+
+/// Rebuild a conversation `transcript` from stored lines (Round 2 audit 2.4):
+/// user and assistant text turns come back as context for the LLM; tool /
+/// system plumbing lines are skipped.
+pub fn transcript_from_stored(stored: &[StoredMessage]) -> Vec<Message> {
+    stored
+        .iter()
+        .filter(|m| m.role == "user" || m.role == "assistant")
+        .map(|m| {
+            if m.role == "user" {
+                Message::user(&m.content)
+            } else {
+                Message::assistant(&m.content)
+            }
+        })
+        .collect()
+}
+
+/// Highest run id in the stored history (0 when empty) — used to keep
+/// `run_id`s collision-free across restarts (Round 2 audit 2.4).
+pub fn max_run_id(stored: &[StoredMessage]) -> u64 {
+    stored.iter().map(|m| m.run_id).max().unwrap_or(0)
+}
+
+/// Append many lines with ONE file open (Round 2 audit 3.4), redacting
+/// secrets (Round 3 S-5), owner-only perms (S-4) and one final fsync (B-5).
+pub fn append_batch(path: impl AsRef<Path>, msgs: &[StoredMessage]) -> Result<(), HistoryError> {
+    use std::io::Write;
+    if msgs.is_empty() {
+        return Ok(());
+    }
+    let mut file = open_history_append(path)?;
+    for m in msgs {
+        writeln!(file, "{}", serde_json::to_string(&redact_message(m))?)?;
+    }
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Convert an agent transcript message into storable line(s).
+/// An assistant message with tool calls expands to one line per tool call
+/// (role `assistant-tool-call`) so tools remain visible in history.
+pub fn from_message(run_id: u64, msg: &Message) -> Vec<StoredMessage> {
+    use crate::provider::Role;
+    let role = match msg.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let mut out = Vec::new();
+    if !msg.content.is_empty() {
+        out.push(StoredMessage {
+            run_id,
+            role: role.into(),
+            content: msg.content.clone(),
+            tool_name: None,
+            tool_call_id: None,
+        });
+    }
+    for tc in &msg.tool_calls {
+        out.push(StoredMessage {
+            run_id,
+            role: "assistant-tool-call".into(),
+            content: tc.arguments.to_string(),
+            tool_name: Some(tc.name.clone()),
+            tool_call_id: Some(tc.id.clone()),
+        });
+    }
+    out
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HistoryError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+/// Redact common secret patterns before anything is persisted (Round 3 S-5).
+/// Line-based, dependency-free scanner:
+/// * `NAME=VALUE` / `NAME: VALUE` where NAME hints at a secret
+/// * `Bearer <token>`
+/// * `sk-…` API keys
+/// * PEM `PRIVATE KEY` blocks (whole block replaced)
+pub fn redact_secrets(content: &str) -> String {
+    let mut out = String::with_capacity(content.len());
+    let mut in_pem = false;
+    for line in content.lines() {
+        // PEM private key blocks.
+        if in_pem {
+            if line.contains("-----END") {
+                in_pem = false;
+                out.push_str("[REDACTED PRIVATE KEY]\n");
+            }
+            continue;
+        }
+        if line.contains("-----BEGIN") && line.contains("PRIVATE KEY") {
+            in_pem = true;
+            continue;
+        }
+        out.push_str(&redact_line(line));
+        out.push('\n');
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+fn redact_line(line: &str) -> String {
+    let mut result = line.to_string();
+    // 1) env-style secret assignments: NAME=VALUE or NAME: VALUE
+    let sep = if let Some(p) = line.find('=') {
+        Some((p, '='))
+    } else {
+        line.find(':').map(|p| (p, ':'))
+    };
+    if let Some((pos, _sep_char)) = sep {
+        let name = line[..pos].trim();
+        let upper = name.to_uppercase();
+        if upper.contains("TOKEN")
+            || upper.contains("SECRET")
+            || upper.contains("PASSWORD")
+            || upper.contains("PASSWD")
+            || (upper.contains("KEY") && !upper.contains("KEYBOARD"))
+        {
+            let value = line[pos + 1..].trim();
+            if !value.is_empty() {
+                // Preserve the original `NAME=` prefix exactly; drop the value.
+                result = format!("{}[REDACTED]", &line[..pos + 1]);
+            }
+        }
+    }
+    // 2) Bearer tokens.
+    if let Some(b) = result.find("Bearer ") {
+        let rest = &result[b + 7..];
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        if end >= 6 {
+            result = format!("{}Bearer [REDACTED]", &result[..b]);
+        }
+    }
+    // 3) OpenAI-style sk- keys.
+    if let Some(s) = result.find("sk-") {
+        let rest = &result[s + 3..];
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .unwrap_or(rest.len());
+        if end >= 20 {
+            result = format!("{}[REDACTED API KEY]", &result[..s]);
+        }
+    }
+    result
+}

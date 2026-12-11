@@ -1,0 +1,107 @@
+//! GGUF backend launcher — spawns llama.cpp server (`lu-llama-server` /
+//! `llama-server`) with a local GGUF file and serves an OpenAI-compatible API.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use tokio::process::Child;
+
+/// Launcher errors.
+#[derive(Debug, thiserror::Error)]
+pub enum GgufError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("server not ready within {0:?}")]
+    NotReady(Duration),
+}
+
+/// Spawns and manages a llama.cpp server process for one GGUF file.
+pub struct GgufLauncher {
+    /// Server binary name or path (e.g. `lu-llama-server`, `llama-server`).
+    pub binary: String,
+    /// GGUF model file to serve.
+    pub model_path: PathBuf,
+    /// Local port for the OpenAI-compatible API.
+    pub port: u16,
+    /// Extra CLI args (ctx size, gpu layers, ...).
+    pub extra_args: Vec<String>,
+    child: Option<Child>,
+}
+
+impl GgufLauncher {
+    pub fn new(binary: impl Into<String>, model_path: impl Into<PathBuf>, port: u16) -> Self {
+        Self {
+            binary: binary.into(),
+            model_path: model_path.into(),
+            port,
+            extra_args: Vec::new(),
+            child: None,
+        }
+    }
+
+    /// CLI arguments for the server process.
+    pub fn build_args(&self) -> Vec<String> {
+        let mut args = vec![
+            "-m".to_string(),
+            self.model_path.to_string_lossy().into_owned(),
+            "--port".to_string(),
+            self.port.to_string(),
+        ];
+        args.extend(self.extra_args.clone());
+        args
+    }
+
+    /// Base URL of the served API.
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    /// Spawn the server process (does not wait for readiness).
+    pub async fn start(&mut self) -> Result<(), GgufError> {
+        let child = tokio::process::Command::new(&self.binary)
+            .args(self.build_args())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        self.child = Some(child);
+        Ok(())
+    }
+
+    /// Stop the server process, if running.
+    pub async fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    }
+
+    /// Whether a server process is running.
+    pub fn is_running(&self) -> bool {
+        self.child.is_some()
+    }
+}
+
+/// Poll `GET {base_url}/health` until it answers 200, or give up after `timeout`.
+pub async fn wait_ready(base_url: &str, timeout: Duration) -> Result<(), GgufError> {
+    let http = reqwest::Client::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        // Each poll gets its own short deadline (Round 2 audit 3.5): a
+        // stalled-but-accepting server must not outlive `timeout`.
+        let attempt = tokio::time::timeout(
+            Duration::from_millis(500),
+            http.get(format!("{}/health", base_url.trim_end_matches('/')))
+                .send(),
+        );
+        if let Ok(Ok(resp)) = attempt.await {
+            if resp.status().is_success() {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(GgufError::NotReady(timeout));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}

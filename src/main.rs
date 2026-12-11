@@ -1,0 +1,89 @@
+//! Entry point (程式入口) — config, tokio runtime, optional server mode, egui window.
+
+use std::path::PathBuf;
+
+use ai_studio_agent::app::AgentApp;
+use ai_studio_agent::config::AppConfig;
+use ai_studio_agent::server::{serve, ServerConfig};
+
+fn xdg_dir(kind: &str) -> PathBuf {
+    let (env, fallback) = match kind {
+        "config" => ("XDG_CONFIG_HOME", ".config"),
+        _ => ("XDG_DATA_HOME", ".local/share"),
+    };
+    match std::env::var(env) {
+        Ok(p) => PathBuf::from(p),
+        Err(_) => {
+            PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(fallback)
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    // --- Config -----------------------------------------------------------
+    let cfg_path = AppConfig::file_path(xdg_dir("config"));
+    let cfg = AppConfig::load(&cfg_path).unwrap_or_default();
+    let history_path = xdg_dir("data")
+        .join("ai-studio-agent")
+        .join("history.jsonl");
+    if let Some(parent) = history_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    // --- Async runtime on a dedicated thread ------------------------------
+    let (handle_tx, handle_rx) = std::sync::mpsc::channel::<tokio::runtime::Handle>();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Runtime::new().expect("failed to build tokio runtime");
+        let _ = handle_tx.send(rt.handle().clone());
+        rt.block_on(std::future::pending::<()>());
+    });
+    let rt_handle = handle_rx.recv().expect("runtime handle");
+
+    // --- Optional server mode (伺服器模式) ----------------------------------
+    if cfg.server_enabled {
+        // S-3: refuse non-loopback binds without an API key.
+        if !ai_studio_agent::server::bind_allowed(&cfg.server_bind, cfg.server_api_key.as_deref()) {
+            eprintln!(
+                "[ai-studio-agent] refusing to start server mode: bind {} is non-loopback and no API key is set. Set server_api_key or bind 127.0.0.1.",
+                cfg.server_bind
+            );
+        } else {
+            let provider = ai_studio_agent::app::build_provider(&cfg);
+            let scfg = ServerConfig {
+                models: vec![cfg.model.clone()],
+                api_key: cfg.server_api_key.clone(),
+            };
+            let bind = cfg.server_bind.clone();
+            println!(
+                "[ai-studio-agent] server mode: http://{bind} (models: {})",
+                cfg.model
+            );
+            rt_handle.spawn(async move {
+                if let Err(e) = serve(provider, scfg, &bind).await {
+                    eprintln!("[server] {e}");
+                }
+            });
+        }
+    }
+
+    // --- Window ------------------------------------------------------------
+    let options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 720.0])
+            .with_title("ai-studio-agent"),
+        ..Default::default()
+    };
+
+    let cfg2 = cfg.clone();
+    let cfg_path2 = cfg_path.clone();
+    let history2 = history_path.clone();
+    eframe::run_native(
+        "ai-studio-agent",
+        options,
+        Box::new(move |_cc| {
+            Ok(Box::new(AgentApp::new(
+                rt_handle, cfg2, cfg_path2, history2,
+            )))
+        }),
+    )
+}
