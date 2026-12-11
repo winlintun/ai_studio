@@ -844,3 +844,10 @@ cargo test                       # 152 → expect ≥160 after fixes
 - **R5-S8** SSRF/redirect/content-type guard before ever exposing `fetch_webpage_text` as a model tool.
 
 *End of Round 5 fix log — Antigravity.*
+
+
+### Fix Log — M2 Release Hardening Addendum (2026-12-11)
+- **R5-F2 HF SHA-256 integrity verification** — ✅ FIXED. Added zero-dependency streaming FIPS 180-4 `Sha256` + `sha256_file` in `src/provider/hf.rs`; verifies 64-hex `X-Linked-Etag`/`ETag` digests on `.part` before promoting to final cache target (`HfError::ChecksumMismatch`, removes corrupt partial). Test: `download_verifies_sha256_etag_and_rejects_corrupt_file`.
+- **R5-F3 GitHub Actions CI** — ✅ ADDED `.github/workflows/ci.yml` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --all-targets`).
+- **CEO DoD #2 Security Trust Model** — ✅ ADDED `docs/SECURITY.md`.
+- **R5-F4 / R5-F5 Packaging & Release Matrix** — ✅ ADDED `packaging/ai-studio-agent.desktop` and `docs/release/release-matrix-template.md`.

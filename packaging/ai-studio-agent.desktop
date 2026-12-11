@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AI Studio Agent
+Comment=Lightweight personal Linux coding-agent desktop app for local GGUF, Ollama, and HuggingFace models
+Exec=ai-studio-agent
+Terminal=false
+Categories=Development;IDE;Utility;
+Keywords=AI;LLM;Coding;Agent;Ollama;GGUF;
+StartupWMClass=ai-studio-agent

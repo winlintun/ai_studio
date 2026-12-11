@@ -416,3 +416,63 @@ async fn download_safetensors_repo_rejects_traversal_in_api_siblings() {
     );
     srv.abort();
 }
+
+#[tokio::test]
+async fn download_verifies_sha256_etag_and_rejects_corrupt_file() {
+    use ai_studio_agent::provider::hf::{sha256_file, HfError};
+    use axum::response::IntoResponse;
+
+    // Official NIST SHA-256("abc")
+    const SHA256_ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    let app = axum::Router::new()
+        .route(
+            "/org/good/resolve/main/model.gguf",
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [("x-linked-etag", format!("\"{SHA256_ABC}\""))],
+                    b"abc".to_vec(),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/org/bad/resolve/main/model.gguf",
+            axum::routing::get(|| async {
+                (
+                    axum::http::StatusCode::OK,
+                    [("x-linked-etag", format!("\"{SHA256_ABC}\""))],
+                    b"corrupted-bytes".to_vec(),
+                )
+                    .into_response()
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dl = HfDownloader::new(dir.path().to_path_buf()).with_base_url(format!("http://{addr}"));
+    let (tx, _rx) = mpsc::channel(8);
+
+    // Valid SHA-256 passes and sha256_file matches.
+    let good_path = dl
+        .download("org/good", "model.gguf", tx.clone())
+        .await
+        .expect("valid sha256 must pass");
+    assert_eq!(sha256_file(&good_path).await.unwrap(), SHA256_ABC);
+
+    // Corrupted payload must be rejected with ChecksumMismatch and target must not exist.
+    let err = dl
+        .download("org/bad", "model.gguf", tx)
+        .await
+        .expect_err("corrupted payload must fail checksum");
+    assert!(
+        matches!(err, HfError::ChecksumMismatch { .. }),
+        "expected ChecksumMismatch, got: {err:?}"
+    );
+    assert!(!dl.target_path("org/bad", "model.gguf").exists());
+    srv.abort();
+}
