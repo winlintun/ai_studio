@@ -1,6 +1,6 @@
 [package]
 name = "ai-studio-agent"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Lightweight personal Linux coding-agent desktop app (egui) for GGUF / Ollama / HuggingFace models with LAN server sharing"
 license = "MIT"
