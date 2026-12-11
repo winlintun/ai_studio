@@ -20,7 +20,9 @@ use crate::agent::tools::ToolExecutor;
 use crate::agent::workspace::{self, GitReview};
 use crate::config::{AppConfig, Backend};
 use crate::provider::gguf::{self, GgufLauncher};
-use crate::provider::hf::{DownloadProgress, HfDownloader};
+use crate::provider::hf::{
+    detect_safetensors_runner, DownloadProgress, HfDownloader, SafetensorsRepoResult,
+};
 use crate::provider::ollama::OllamaClient;
 use crate::provider::openai::OpenAiCompatClient;
 use crate::provider::{LlmProvider, Message, Role};
@@ -108,6 +110,7 @@ enum GgufUiEvent {
 enum HfUiEvent {
     Progress(DownloadProgress),
     Done { path: PathBuf, skipped: bool },
+    SafetensorsDone(SafetensorsRepoResult),
     Failed(String),
 }
 
@@ -814,15 +817,41 @@ impl AgentApp {
                     Ok(HfUiEvent::Done { path, skipped }) => {
                         self.hf_downloading = false;
                         let path_str = path.to_string_lossy().into_owned();
-                        self.edit_gguf_model_path = path_str.clone();
+                        if path_str.ends_with(".gguf") {
+                            self.edit_gguf_model_path = path_str.clone();
+                        }
                         let msg = if skipped {
                             format!("ℹ HF model already cached (skipped): {path_str}")
-                        } else {
+                        } else if path_str.ends_with(".gguf") {
                             format!(
-                                "✅ HF model downloaded: {path_str} (path filled in GGUF settings)"
+                                "✅ HF GGUF downloaded: {path_str} (path filled in GGUF settings)"
                             )
+                        } else {
+                            format!("✅ HF file downloaded: {path_str}")
                         };
                         self.chat.push(ChatLine::Status(msg));
+                        hf_done = true;
+                    }
+                    Ok(HfUiEvent::SafetensorsDone(res)) => {
+                        self.hf_downloading = false;
+                        let dir_str = res.repo_dir.to_string_lossy().into_owned();
+                        let runner_hint = match detect_safetensors_runner() {
+                            Some("vllm") => {
+                                format!("Serve with: vllm serve {dir_str} --port 8000 (then pick OpenAI-compat)")
+                            }
+                            Some(bin) => {
+                                format!("Detected {bin} on PATH — serve {dir_str} as OpenAI-compat")
+                            }
+                            None => {
+                                format!("Install vllm/sglang to serve {dir_str} on OpenAI-compat")
+                            }
+                        };
+                        self.chat.push(ChatLine::Status(format!(
+                            "✅ Safetensors repo ready ({} downloaded, {} cached, {} shard(s)) at {dir_str}. {runner_hint}",
+                            res.files_downloaded,
+                            res.files_skipped,
+                            res.weight_files.len(),
+                        )));
                         hf_done = true;
                     }
                     Ok(HfUiEvent::Failed(err)) => {
@@ -1140,10 +1169,14 @@ impl AgentApp {
         }
         let repo = self.hf_repo.trim().to_string();
         let file = self.hf_file.trim().to_string();
-        if repo.is_empty() || file.is_empty() {
+        if repo.is_empty() {
             self.chat.push(ChatLine::Status(
-                "⚠ enter both HF repo id (e.g. Qwen/...) and GGUF filename".into(),
+                "⚠ enter HF repo id (e.g. Qwen/... or google/gemma-...)".into(),
             ));
+            return;
+        }
+        if file.is_empty() {
+            self.start_hf_safetensors_download();
             return;
         }
         let cache_dir = self.hf_cache_dir.clone();
@@ -1171,6 +1204,51 @@ impl AgentApp {
             match res {
                 Ok((path, skipped)) => {
                     let _ = tx.send(HfUiEvent::Done { path, skipped }).await;
+                }
+                Err(e) => {
+                    let _ = tx.send(HfUiEvent::Failed(e.to_string())).await;
+                }
+            }
+        });
+    }
+
+    fn start_hf_safetensors_download(&mut self) {
+        if self.hf_downloading {
+            return;
+        }
+        let repo = self.hf_repo.trim().to_string();
+        if repo.is_empty() {
+            self.chat.push(ChatLine::Status(
+                "⚠ enter HF repo id (e.g. google/gemma-4-26B-A4B-it)".into(),
+            ));
+            return;
+        }
+        let cache_dir = self.hf_cache_dir.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        self.hf_rx = Some(rx);
+        self.hf_downloading = true;
+        self.hf_progress = Some(DownloadProgress {
+            downloaded: 0,
+            total: None,
+        });
+        self.chat.push(ChatLine::Status(format!(
+            "⬇ downloading Safetensors repo {repo} (weights + config + tokenizer) …"
+        )));
+
+        self.rt.spawn(async move {
+            let dl = HfDownloader::new(cache_dir);
+            let (prog_tx, mut prog_rx) = tokio::sync::mpsc::channel::<DownloadProgress>(64);
+            let fwd_tx = tx.clone();
+            let fwd = tokio::spawn(async move {
+                while let Some(p) = prog_rx.recv().await {
+                    let _ = fwd_tx.send(HfUiEvent::Progress(p)).await;
+                }
+            });
+            let res = dl.download_safetensors_repo(&repo, prog_tx).await;
+            let _ = fwd.await;
+            match res {
+                Ok(summary) => {
+                    let _ = tx.send(HfUiEvent::SafetensorsDone(summary)).await;
                 }
                 Err(e) => {
                     let _ = tx.send(HfUiEvent::Failed(e.to_string())).await;
@@ -3117,9 +3195,9 @@ impl AgentApp {
                 ui.add_space(8.0);
                 ui.separator();
 
-                // Section 4: HuggingFace GGUF Download
+                // Section 4: HuggingFace Model Download (GGUF & Safetensors)
                 ui.label(
-                    egui::RichText::new("Download GGUF from HuggingFace")
+                    egui::RichText::new("Download from HuggingFace (GGUF / Safetensors)")
                         .strong()
                         .size(13.5)
                         .color(theme::ACCENT),
@@ -3131,25 +3209,38 @@ impl AgentApp {
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.hf_repo)
-                        .hint_text("Qwen/Qwen2.5-Coder-7B-Instruct-GGUF")
+                        .hint_text("Qwen/...-GGUF or google/gemma-4-26B-A4B-it")
                         .desired_width(f32::INFINITY),
                 );
                 ui.label(
-                    egui::RichText::new("Filename")
+                    egui::RichText::new("Filename (optional for Safetensors repos)")
                         .size(12.0)
                         .color(theme::TEXT_MUTED),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.hf_file)
-                        .hint_text("qwen2.5-coder-7b-instruct-q4_k_m.gguf")
+                        .hint_text(
+                            "model.gguf or model.safetensors (blank = full Safetensors repo)",
+                        )
                         .desired_width(f32::INFINITY),
                 );
-                if ui
-                    .add_enabled(!self.hf_downloading, egui::Button::new("Download GGUF"))
-                    .clicked()
-                {
-                    self.start_hf_download();
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.hf_downloading, egui::Button::new("Download file"))
+                        .clicked()
+                    {
+                        self.start_hf_download();
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.hf_downloading,
+                            egui::Button::new("Download Safetensors repo"),
+                        )
+                        .clicked()
+                    {
+                        self.start_hf_safetensors_download();
+                    }
+                });
                 ui.label(
                     egui::RichText::new(format!(
                         "Cache: {} (uses HF_TOKEN if set)",

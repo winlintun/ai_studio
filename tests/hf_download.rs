@@ -300,3 +300,119 @@ async fn zero_byte_existing_file_is_not_trusted() {
         "real payload must replace the leftover"
     );
 }
+
+// ---- Safetensors repo support (single + sharded model.safetensors) -----------
+
+#[tokio::test]
+async fn list_repo_files_parses_siblings_and_detects_safetensors_bundle() {
+    use ai_studio_agent::provider::hf::{
+        detect_model_format, select_safetensors_bundle, HfModelFormat,
+    };
+
+    let app = axum::Router::new().route(
+        "/api/models/google/gemma-mock",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({
+                "siblings": [
+                    { "rfilename": "README.md" },
+                    { "rfilename": "config.json" },
+                    { "rfilename": "tokenizer.json" },
+                    { "rfilename": "model.safetensors.index.json" },
+                    { "rfilename": "model-00001-of-00002.safetensors" },
+                    { "rfilename": "model-00002-of-00002.safetensors" }
+                ]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dl = HfDownloader::new(dir.path().to_path_buf()).with_base_url(format!("http://{addr}"));
+    let files = dl.list_repo_files("google/gemma-mock").await.unwrap();
+    assert_eq!(detect_model_format(&files), HfModelFormat::Safetensors);
+
+    let bundle = select_safetensors_bundle(&files);
+    assert!(bundle.contains(&"config.json".to_string()));
+    assert!(bundle.contains(&"tokenizer.json".to_string()));
+    assert!(bundle.contains(&"model.safetensors.index.json".to_string()));
+    assert!(bundle.contains(&"model-00001-of-00002.safetensors".to_string()));
+    assert!(bundle.contains(&"model-00002-of-00002.safetensors".to_string()));
+    assert!(!bundle.contains(&"README.md".to_string()));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn download_safetensors_repo_fetches_sharded_weights_and_config_files() {
+    let app = axum::Router::new()
+        .route(
+            "/api/models/google/gemma-mock",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "siblings": [
+                        { "rfilename": "config.json" },
+                        { "rfilename": "tokenizer.json" },
+                        { "rfilename": "model.safetensors" },
+                        { "rfilename": "README.md" }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/google/gemma-mock/resolve/main/config.json",
+            axum::routing::get(|| async { r#"{"model_type":"gemma"}"# }),
+        )
+        .route(
+            "/google/gemma-mock/resolve/main/tokenizer.json",
+            axum::routing::get(|| async { r#"{"version":"1.0"}"# }),
+        )
+        .route(
+            "/google/gemma-mock/resolve/main/model.safetensors",
+            axum::routing::get(|| async { vec![42u8; 64] }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dl = HfDownloader::new(dir.path().to_path_buf()).with_base_url(format!("http://{addr}"));
+    let (tx, _rx) = mpsc::channel(32);
+
+    let res = dl
+        .download_safetensors_repo("google/gemma-mock", tx)
+        .await
+        .expect("safetensors repo download ok");
+    assert_eq!(res.files_downloaded, 3);
+    assert_eq!(res.files_skipped, 0);
+    assert_eq!(res.weight_files, vec!["model.safetensors"]);
+    assert!(res.repo_dir.join("config.json").is_file());
+    assert!(res.repo_dir.join("model.safetensors").is_file());
+    srv.abort();
+}
+
+#[tokio::test]
+async fn download_safetensors_repo_rejects_traversal_in_api_siblings() {
+    let app = axum::Router::new().route(
+        "/api/models/evil/repo",
+        axum::routing::get(|| async {
+            axum::Json(serde_json::json!({
+                "siblings": [
+                    { "rfilename": "../escape.safetensors" }
+                ]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dl = HfDownloader::new(dir.path().to_path_buf()).with_base_url(format!("http://{addr}"));
+    let err = dl.list_repo_files("evil/repo").await.unwrap_err();
+    assert!(
+        err.to_string().contains("invalid repo/file name"),
+        "got: {err}"
+    );
+    srv.abort();
+}

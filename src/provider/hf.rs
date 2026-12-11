@@ -1,9 +1,11 @@
-//! HuggingFace GGUF downloader (模型下載).
+//! HuggingFace model downloader (模型下載 — GGUF & Safetensors).
 //!
 //! Downloads `https://huggingface.co/{repo}/resolve/main/{file}` with resume
-//! support (HTTP Range) and byte-progress events. Names are validated against
-//! path traversal (Round 3 audit S-1); files are stored under a simple
-//! `models--{repo}/{file}` cache layout (NOT the hf-hub `snapshots/` layout).
+//! support (HTTP Range) and byte-progress events. Supports both single-file
+//! `.gguf` models and single/sharded `model.safetensors` repositories (including
+//! `config.json` / `tokenizer*.json` / `model.safetensors.index.json`).
+//! Names are validated against path traversal (Round 3 audit S-1); files are
+//! stored under `models--{encoded_repo}/{file}`.
 
 use std::path::PathBuf;
 
@@ -22,6 +24,70 @@ pub enum HfError {
     BadName(String),
     #[error("download incomplete: got {got} of {expected} bytes")]
     Incomplete { got: u64, expected: u64 },
+    #[error("no safetensors weight files found in repo `{0}`")]
+    NoSafetensorsFound(String),
+}
+
+/// Detected weight format of a HuggingFace repository.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HfModelFormat {
+    Gguf,
+    Safetensors,
+    Unknown,
+}
+
+/// Summary returned by [`HfDownloader::download_safetensors_repo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetensorsRepoResult {
+    pub repo_dir: PathBuf,
+    pub files_downloaded: usize,
+    pub files_skipped: usize,
+    pub weight_files: Vec<String>,
+}
+
+/// Inspect a repository's file list to determine its primary weight format.
+pub fn detect_model_format(files: &[String]) -> HfModelFormat {
+    if files.iter().any(|f| f.ends_with(".safetensors")) {
+        HfModelFormat::Safetensors
+    } else if files.iter().any(|f| f.ends_with(".gguf")) {
+        HfModelFormat::Gguf
+    } else {
+        HfModelFormat::Unknown
+    }
+}
+
+/// Select all files needed to run a local `model.safetensors` (single or sharded)
+/// repository: all `*.safetensors` weights, index JSON, and essential config/tokenizer files.
+pub fn select_safetensors_bundle(files: &[String]) -> Vec<String> {
+    const ESSENTIAL_META: &[&str] = &[
+        "config.json",
+        "generation_config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "tokenizer.model",
+        "preprocessor_config.json",
+        "chat_template.json",
+        "chat_template.jinja",
+        "model.safetensors.index.json",
+    ];
+    let mut selected: Vec<String> = files
+        .iter()
+        .filter(|f| f.ends_with(".safetensors") || ESSENTIAL_META.contains(&f.as_str()))
+        .cloned()
+        .collect();
+    selected.sort();
+    selected
+}
+
+/// Detect a local OpenAI-compatible runtime on `PATH` capable of serving
+/// `model.safetensors` directories directly on Linux.
+pub fn detect_safetensors_runner() -> Option<&'static str> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    ["vllm", "sglang", "text-generation-launcher"]
+        .into_iter()
+        .find(|&bin| dirs.iter().any(|d| d.join(bin).is_file()))
 }
 
 /// Progress event for a download.
@@ -83,12 +149,83 @@ impl HfDownloader {
         )
     }
 
-    /// Local target path, hf-hub style: `models--{repo with / -> --}/{file}`.
-    pub fn target_path(&self, repo: &str, file: &str) -> PathBuf {
+    /// Local cache directory for a repository (`models--{encoded_repo}`).
+    pub fn repo_dir(&self, repo: &str) -> PathBuf {
         // S-11 (Round 4): percent-encode `/` and `%` in the repo id so `a/b`
         // and `a--b` can never collide in the cache.
         let encoded = repo.replace('%', "%25").replace('/', "%2F");
-        self.cache_dir.join(format!("models--{encoded}")).join(file)
+        self.cache_dir.join(format!("models--{encoded}"))
+    }
+
+    /// Local target path: `models--{encoded_repo}/{file}`.
+    pub fn target_path(&self, repo: &str, file: &str) -> PathBuf {
+        self.repo_dir(repo).join(file)
+    }
+
+    /// Query `{base_url}/api/models/{repo}` and return all validated repository filenames.
+    pub async fn list_repo_files(&self, repo: &str) -> Result<Vec<String>, HfError> {
+        Self::validate_name(repo)?;
+        let url = format!("{}/api/models/{repo}", self.base_url.trim_end_matches('/'));
+        let mut request = self.http.get(&url);
+        if let Some(tok) = &self.token {
+            request = request.bearer_auth(tok);
+        }
+        let resp = request.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(HfError::BadStatus(status));
+        }
+        let body: serde_json::Value = resp.json().await?;
+        let mut files = Vec::new();
+        if let Some(siblings) = body.get("siblings").and_then(|s| s.as_array()) {
+            for item in siblings {
+                if let Some(name) = item.get("rfilename").and_then(|v| v.as_str()) {
+                    // Reject any malicious path traversal from API metadata (S-1).
+                    Self::validate_name(name)?;
+                    files.push(name.to_string());
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// Download all `*.safetensors` weights (single or sharded) plus essential
+    /// config/tokenizer files from a HuggingFace repo into `repo_dir(repo)`.
+    pub async fn download_safetensors_repo(
+        &self,
+        repo: &str,
+        progress: tokio::sync::mpsc::Sender<DownloadProgress>,
+    ) -> Result<SafetensorsRepoResult, HfError> {
+        let all_files = self.list_repo_files(repo).await?;
+        let bundle = select_safetensors_bundle(&all_files);
+        let weight_files: Vec<String> = bundle
+            .iter()
+            .filter(|f| f.ends_with(".safetensors"))
+            .cloned()
+            .collect();
+        if weight_files.is_empty() {
+            return Err(HfError::NoSafetensorsFound(repo.to_string()));
+        }
+
+        let mut files_downloaded = 0usize;
+        let mut files_skipped = 0usize;
+        for file in &bundle {
+            let (_path, skipped) = self
+                .download_if_missing(repo, file, progress.clone())
+                .await?;
+            if skipped {
+                files_skipped += 1;
+            } else {
+                files_downloaded += 1;
+            }
+        }
+
+        Ok(SafetensorsRepoResult {
+            repo_dir: self.repo_dir(repo),
+            files_downloaded,
+            files_skipped,
+            weight_files,
+        })
     }
 
     /// Validate a repo or file name: no absolute paths, no `..`/`.`/empty
