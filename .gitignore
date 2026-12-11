@@ -5,3 +5,5 @@
 .agents/
 skills/
 skills-lock.json
+qwen-code/
+.ai-studio/

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agent::sandbox::{ExecutionEnv, ToolPolicyMatrix};
+use crate::agent::sandbox::{ApprovalMode, ExecutionEnv, ToolPolicyMatrix};
 
 fn default_gguf_port() -> u16 {
     8081
@@ -93,6 +93,10 @@ pub struct AppConfig {
     pub docker_image: String,
     /// Per-tool authorization policy matrix (v0.8).
     pub tool_policy: ToolPolicyMatrix,
+    /// Interactive tool approval posture (`plan` / `ask_per_tool` / `auto_edit` / `yolo`).
+    pub approval_mode: ApprovalMode,
+    /// Persistent desktop UI zoom factor (`Ctrl+` / `Ctrl-` / `Ctrl+0`, clamped 0.75..=1.75).
+    pub ui_zoom: f32,
     /// Workspaces explicitly trusted by the user to apply privileged
     /// `.ai-studio/profile.toml` overrides (execution_env, allowlist, policy) (R5-S2).
     pub trusted_workspaces: Vec<PathBuf>,
@@ -123,6 +127,8 @@ impl Default for AppConfig {
             execution_env: ExecutionEnv::Host,
             docker_image: "debian:bookworm-slim".into(),
             tool_policy: ToolPolicyMatrix::default(),
+            approval_mode: ApprovalMode::AutoEdit,
+            ui_zoom: 1.0,
             trusted_workspaces: Vec::new(),
         }
     }

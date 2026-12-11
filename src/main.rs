@@ -24,17 +24,26 @@ fn main() -> eframe::Result<()> {
     let cfg_path = AppConfig::file_path(xdg_dir("config"));
     // L-4 (Round 4): surface malformed config errors instead of silently
     // falling back to defaults (which could drop server_api_key).
-    let cfg = match AppConfig::load(&cfg_path) {
+    let mut cfg = match AppConfig::load(&cfg_path) {
         Ok(c) => {
-            let ws = c.workspace_root.clone();
+            let ws = std::env::var("AI_STUDIO_WORKSPACE")
+                .ok()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| c.workspace_root.clone());
             match AppConfig::load_with_workspace_profile(&cfg_path, &ws) {
-                Ok(merged) => merged,
+                Ok(mut merged) => {
+                    merged.workspace_root = ws;
+                    merged
+                }
                 Err(e) => {
                     eprintln!(
                         "[ai-studio-agent] warning: failed to load workspace profile in {}: {e} — using global config",
                         ws.display()
                     );
-                    c
+                    let mut fallback = c;
+                    fallback.workspace_root = ws;
+                    fallback
                 }
             }
         }
@@ -46,6 +55,7 @@ fn main() -> eframe::Result<()> {
             AppConfig::default()
         }
     };
+    cfg.ui_zoom = cfg.ui_zoom.clamp(0.75, 1.75);
     let history_path = xdg_dir("data")
         .join("ai-studio-agent")
         .join("history.jsonl");

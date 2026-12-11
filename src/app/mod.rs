@@ -3736,9 +3736,7 @@ impl AgentApp {
                                                 .color(theme::SUCCESS),
                                         );
                                         ui.add_space(2.0);
-                                        ui.add(
-                                            egui::Label::new(text.as_str()).wrap().selectable(true),
-                                        );
+                                        render_assistant_markdown(ui, text.as_str());
                                     });
                                     ui.add_space(8.0);
                                 }
@@ -3932,6 +3930,32 @@ impl AgentApp {
                         }
                     }
                     ui.separator();
+                    let approval_label = format!("🛡 {}", self.cfg.approval_mode.label());
+                    if ui
+                        .add_enabled(
+                            !self.busy,
+                            egui::Button::new(
+                                egui::RichText::new(approval_label)
+                                    .size(11.0)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .fill(theme::BG_ELEVATED),
+                        )
+                        .on_hover_text(
+                            "Click to cycle tool approval posture (Plan / Ask / Auto-Edit / YOLO)",
+                        )
+                        .clicked()
+                    {
+                        use crate::agent::sandbox::ApprovalMode;
+                        self.cfg.approval_mode = match self.cfg.approval_mode {
+                            ApprovalMode::Plan => ApprovalMode::AskPerTool,
+                            ApprovalMode::AskPerTool => ApprovalMode::AutoEdit,
+                            ApprovalMode::AutoEdit => ApprovalMode::Yolo,
+                            ApprovalMode::Yolo => ApprovalMode::Plan,
+                        };
+                        let _ = self.cfg.save(&self.cfg_path);
+                    }
+                    ui.separator();
                     for skill_cmd in ["/review", "/bugfix", "/test", "/plan"] {
                         if ui
                             .add_enabled(
@@ -3974,7 +3998,32 @@ impl eframe::App for AgentApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if !self.theme_applied {
             theme::apply(ui.ctx());
+            ui.ctx().set_zoom_factor(self.cfg.ui_zoom.clamp(0.75, 1.75));
             self.theme_applied = true;
+        }
+        // Qwen-style keyboard window zoom: Ctrl+= / Ctrl+- / Ctrl+0 (persisted).
+        let zoom_delta = ui.input(|i| {
+            if !i.modifiers.command {
+                return None;
+            }
+            if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
+                Some(0.1_f32)
+            } else if i.key_pressed(egui::Key::Minus) {
+                Some(-0.1_f32)
+            } else if i.key_pressed(egui::Key::Num0) {
+                Some(0.0_f32)
+            } else {
+                None
+            }
+        });
+        if let Some(delta) = zoom_delta {
+            self.cfg.ui_zoom = if delta == 0.0 {
+                1.0
+            } else {
+                (self.cfg.ui_zoom + delta).clamp(0.75, 1.75)
+            };
+            ui.ctx().set_zoom_factor(self.cfg.ui_zoom);
+            let _ = self.cfg.save(&self.cfg_path);
         }
         self.drain_events();
         if self.streaming_idx.is_some() {
@@ -4127,4 +4176,115 @@ fn pick_linux_path_blocking(directory: bool) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Render assistant Markdown with boxed fenced code blocks, one-click Copy button,
+/// and colorized `+`/`-` diff lines when the fence language is `diff`.
+fn render_assistant_markdown(ui: &mut egui::Ui, text: &str) {
+    let mut prose = String::new();
+    let mut code = String::new();
+    let mut code_lang = String::new();
+    let mut in_code = false;
+
+    let flush_prose = |ui: &mut egui::Ui, buf: &mut String| {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            ui.add(egui::Label::new(trimmed).wrap().selectable(true));
+            ui.add_space(4.0);
+        }
+        buf.clear();
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if in_code {
+                let code_text = code.trim_end().to_string();
+                let lang_label = if code_lang.is_empty() {
+                    "code".to_string()
+                } else {
+                    code_lang.clone()
+                };
+                let is_diff = lang_label.eq_ignore_ascii_case("diff");
+                theme::tool_card().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(lang_label.as_str())
+                                .size(11.0)
+                                .color(theme::ACCENT_HOVER),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(code_text.clone());
+                            }
+                        });
+                    });
+                    ui.separator();
+                    if is_diff {
+                        for dl in code_text.lines() {
+                            let color = if dl.starts_with('+') && !dl.starts_with("+++") {
+                                theme::SUCCESS
+                            } else if dl.starts_with('-') && !dl.starts_with("---") {
+                                theme::DANGER
+                            } else if dl.starts_with("@@") {
+                                theme::ACCENT_HOVER
+                            } else {
+                                theme::TEXT_PRIMARY
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(dl).monospace().size(12.2).color(color),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(code_text.as_str())
+                                    .monospace()
+                                    .size(12.2)
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                });
+                ui.add_space(4.0);
+                code.clear();
+                code_lang.clear();
+                in_code = false;
+            } else {
+                flush_prose(ui, &mut prose);
+                code_lang = rest.trim().to_string();
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code.push_str(line);
+            code.push('\n');
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    if in_code && !code.trim().is_empty() {
+        theme::tool_card().show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(code.trim_end())
+                        .monospace()
+                        .size(12.2)
+                        .color(theme::TEXT_PRIMARY),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        });
+    } else {
+        flush_prose(ui, &mut prose);
+    }
 }
