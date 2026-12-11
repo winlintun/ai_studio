@@ -7,11 +7,13 @@ use std::sync::Arc;
 
 use eframe::egui;
 
+use crate::agent::automation::{run_forge_parallel, AutomationStore, ForgeTask, ForgeWorkerResult};
 use crate::agent::history;
 use crate::agent::knowledge::{self, KnowledgeCard, SecurityFinding};
 use crate::agent::runner::{
     approximate_tokens, expand_file_mentions, trim_to_budget, Agent, AgentEvent, AgentMode,
 };
+use crate::agent::sandbox::{detect_available_envs, ExecutionEnv, ToolDecision};
 use crate::agent::tasks::TaskStore;
 use crate::agent::tools::ToolExecutor;
 use crate::agent::workspace::{self, GitReview};
@@ -63,12 +65,13 @@ enum BackendKind {
     Gguf,
 }
 
-/// Which tab is active in the right-hand workbench drawer (v0.6/v0.7).
+/// Which tab is active in the right-hand workbench drawer (v0.6/v0.7/v0.8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Files,
     Git,
     Knowledge,
+    Forge,
     Monitor,
     Settings,
 }
@@ -89,6 +92,7 @@ enum WorkspaceUiEvent {
     },
     WikiGenerated(String),
     SecurityScanned(Vec<SecurityFinding>),
+    ForgeDone(Vec<ForgeWorkerResult>),
     ActionResult(String),
 }
 
@@ -204,6 +208,16 @@ pub struct AgentApp {
     repo_wiki_preview: String,
     security_findings: Option<Vec<SecurityFinding>>,
     show_help: bool,
+
+    // v0.8 Linux sandbox, Automations & Forge parallel workers.
+    automations_path: PathBuf,
+    automation_store: AutomationStore,
+    new_auto_name: String,
+    new_auto_prompt: String,
+    forge_prompts_text: String,
+    forge_running: bool,
+    forge_results: Vec<ForgeWorkerResult>,
+    available_envs: Vec<ExecutionEnv>,
 }
 
 impl AgentApp {
@@ -247,6 +261,9 @@ impl AgentApp {
         let hf_cache_dir = data_dir.join("hf-cache");
         let tasks_path = data_dir.join("tasks.json");
         let task_store = TaskStore::load(&tasks_path).unwrap_or_default();
+        let automations_path = data_dir.join("automations.json");
+        let automation_store = AutomationStore::load(&automations_path).unwrap_or_default();
+        let available_envs = detect_available_envs();
 
         // Restore history (Round 1 2.2 + Round 2 2.4/3.3 + Round 3 B-10/P-4):
         // tail read (no full-file parse), whole-run boundary, transcript
@@ -328,6 +345,14 @@ impl AgentApp {
             repo_wiki_preview: String::new(),
             security_findings: None,
             show_help: false,
+            automations_path,
+            automation_store,
+            new_auto_name: String::new(),
+            new_auto_prompt: String::new(),
+            forge_prompts_text: String::new(),
+            forge_running: false,
+            forge_results: Vec::new(),
+            available_envs,
             cfg,
             cfg_path,
             history_path,
@@ -424,6 +449,9 @@ impl AgentApp {
             std::time::Duration::from_secs(self.cfg.command_timeout_secs.max(1));
         executor.command_allowlist = self.cfg.command_allowlist.clone();
         executor.block_destructive = self.cfg.block_destructive;
+        executor.execution_env = self.cfg.execution_env;
+        executor.docker_image = self.cfg.docker_image.clone();
+        executor.tool_policy = self.cfg.tool_policy.clone();
         let model = self.cfg.model.clone();
         let active_mode = self.active_mode;
         let system_prompt = format!("{SYSTEM_PROMPT}{}", active_mode.system_hint());
@@ -863,6 +891,15 @@ impl AgentApp {
                         self.security_findings = Some(findings);
                         ws_done = true;
                     }
+                    Ok(WorkspaceUiEvent::ForgeDone(results)) => {
+                        self.forge_running = false;
+                        self.forge_results = results;
+                        self.chat.push(ChatLine::Status(format!(
+                            "Forge finished {} worker(s)",
+                            self.forge_results.len()
+                        )));
+                        ws_done = true;
+                    }
                     Ok(WorkspaceUiEvent::ActionResult(msg)) => {
                         self.chat.push(ChatLine::Status(msg));
                         ws_done = true;
@@ -965,7 +1002,7 @@ impl AgentApp {
             RightTab::Files => self.refresh_workspace_files(),
             RightTab::Git => self.refresh_git_review(),
             RightTab::Knowledge => self.refresh_knowledge(),
-            RightTab::Monitor | RightTab::Settings => {}
+            RightTab::Forge | RightTab::Monitor | RightTab::Settings => {}
         }
     }
 
@@ -1358,6 +1395,7 @@ impl AgentApp {
                 for (tab, label) in [
                     (RightTab::Settings, "Settings"),
                     (RightTab::Monitor, "Monitor"),
+                    (RightTab::Forge, "Forge"),
                     (RightTab::Knowledge, "Wiki"),
                     (RightTab::Git, "Git"),
                     (RightTab::Files, "Files"),
@@ -1531,6 +1569,7 @@ impl AgentApp {
                 RightTab::Files => "Workspace files",
                 RightTab::Git => "Review & commit",
                 RightTab::Knowledge => "Knowledge & security",
+                RightTab::Forge => "Forge & automations",
                 RightTab::Monitor => "Task monitor",
                 RightTab::Settings => "Settings",
             };
@@ -1552,9 +1591,202 @@ impl AgentApp {
             RightTab::Files => self.files_tab(ui),
             RightTab::Git => self.git_tab(ui),
             RightTab::Knowledge => self.knowledge_tab(ui),
+            RightTab::Forge => self.forge_tab(ui),
             RightTab::Monitor => self.monitor_tab(ui),
             RightTab::Settings => self.settings_drawer(ui),
         }
+    }
+
+    fn forge_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("forge-scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                // 1. Forge parallel multi-worker runner
+                ui.label(
+                    egui::RichText::new("Forge — parallel workers")
+                        .strong()
+                        .size(13.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Enter one independent task per line. Workers run in parallel (up to 3 concurrent).",
+                    )
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.forge_prompts_text)
+                        .hint_text("Audit src/config.rs\nSummarize tests/server.rs")
+                        .desired_rows(4)
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                if ui
+                    .add_enabled(
+                        !self.forge_running && !self.forge_prompts_text.trim().is_empty(),
+                        egui::Button::new(if self.forge_running {
+                            "Running workers…"
+                        } else {
+                            "Run Forge"
+                        }),
+                    )
+                    .clicked()
+                {
+                    let tasks: Vec<ForgeTask> = self
+                        .forge_prompts_text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .enumerate()
+                        .map(|(i, line)| ForgeTask {
+                            title: format!("Worker {}", i + 1),
+                            prompt: line.to_string(),
+                        })
+                        .collect();
+                    if !tasks.is_empty() {
+                        self.forge_running = true;
+                        let provider = self.provider.clone();
+                        let root = self.cfg.workspace_root.clone();
+                        let model = self.cfg.model.clone();
+                        let mode = self.active_mode;
+                        let max_steps = self.cfg.max_steps;
+                        let max_ctx = self.cfg.max_context_tokens;
+                        let (tx, rx) = tokio::sync::mpsc::channel(2);
+                        self.workspace_rx = Some(rx);
+                        self.rt.spawn(async move {
+                            let res = run_forge_parallel(
+                                provider, root, model, mode, max_steps, max_ctx, tasks, 3,
+                            )
+                            .await;
+                            let _ = tx.send(WorkspaceUiEvent::ForgeDone(res)).await;
+                        });
+                    }
+                }
+                for r in &self.forge_results {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_ELEVATED)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            let badge = if r.ok { "OK" } else { "ERR" };
+                            let color = if r.ok { theme::SUCCESS } else { theme::DANGER };
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(r.title.as_str())
+                                        .strong()
+                                        .size(12.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(egui::RichText::new(badge).size(11.0).color(color));
+                            });
+                            let preview: String = r.output.chars().take(240).collect();
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(preview)
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 2. Saved local automations
+                ui.label(
+                    egui::RichText::new("Local automations")
+                        .strong()
+                        .size(13.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_auto_name)
+                        .hint_text("Automation name (e.g. Security check)")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(3.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_auto_prompt)
+                        .hint_text("Prompt to run when triggered…")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(3.0);
+                if ui.button("Add automation").clicked()
+                    && !self.new_auto_name.trim().is_empty()
+                    && !self.new_auto_prompt.trim().is_empty()
+                {
+                    let name = self.new_auto_name.trim().to_string();
+                    let prompt = self.new_auto_prompt.trim().to_string();
+                    self.new_auto_name.clear();
+                    self.new_auto_prompt.clear();
+                    self.automation_store.add_rule(name, prompt, 60);
+                    let _ = self.automation_store.save(&self.automations_path);
+                }
+
+                let mut trigger_prompt: Option<String> = None;
+                let mut toggle_id: Option<String> = None;
+                let mut remove_id: Option<String> = None;
+                for rule in &self.automation_store.rules {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_ELEVATED)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(rule.name.as_str())
+                                        .strong()
+                                        .size(12.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("Del").clicked() {
+                                            remove_id = Some(rule.id.clone());
+                                        }
+                                        let lbl = if rule.enabled { "On" } else { "Off" };
+                                        if ui.small_button(lbl).clicked() {
+                                            toggle_id = Some(rule.id.clone());
+                                        }
+                                        if ui
+                                            .add_enabled(!self.busy, egui::Button::new("Run").small())
+                                            .clicked()
+                                        {
+                                            trigger_prompt = Some(rule.prompt.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.label(
+                                egui::RichText::new(rule.prompt.as_str())
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                }
+                if let Some(id) = toggle_id {
+                    self.automation_store.toggle_rule(&id);
+                    let _ = self.automation_store.save(&self.automations_path);
+                }
+                if let Some(id) = remove_id {
+                    self.automation_store.remove_rule(&id);
+                    let _ = self.automation_store.save(&self.automations_path);
+                }
+                if let Some(prompt) = trigger_prompt {
+                    self.input = prompt;
+                    self.send();
+                }
+            });
     }
 
     fn knowledge_tab(&mut self, ui: &mut egui::Ui) {
@@ -2416,6 +2648,71 @@ impl AgentApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.edit_max_context_tokens)
                         .desired_width(120.0),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                // Section 2.5: Linux Execution Environment & Tool Policy (v0.8)
+                ui.label(
+                    egui::RichText::new("Execution sandbox & tool policy (Linux)")
+                        .strong()
+                        .size(13.5)
+                        .color(theme::ACCENT),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for env in [
+                        ExecutionEnv::Host,
+                        ExecutionEnv::Bubblewrap,
+                        ExecutionEnv::Docker,
+                    ] {
+                        let installed = self.available_envs.contains(&env);
+                        let label = if installed {
+                            env.label().to_string()
+                        } else {
+                            format!("{} (not found)", env.label())
+                        };
+                        ui.selectable_value(&mut self.cfg.execution_env, env, label);
+                    }
+                });
+                if self.cfg.execution_env == ExecutionEnv::Docker {
+                    ui.label(
+                        egui::RichText::new("Docker image")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg.docker_image)
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                let mut allow_write = self.cfg.tool_policy.write_file == ToolDecision::Allow;
+                if ui.checkbox(&mut allow_write, "Allow write_file").changed() {
+                    self.cfg.tool_policy.write_file = if allow_write {
+                        ToolDecision::Allow
+                    } else {
+                        ToolDecision::Deny
+                    };
+                }
+                let mut allow_edit = self.cfg.tool_policy.edit_file == ToolDecision::Allow;
+                if ui.checkbox(&mut allow_edit, "Allow edit_file").changed() {
+                    self.cfg.tool_policy.edit_file = if allow_edit {
+                        ToolDecision::Allow
+                    } else {
+                        ToolDecision::Deny
+                    };
+                }
+                let mut allow_exec = self.cfg.tool_policy.execute == ToolDecision::Allow;
+                if ui.checkbox(&mut allow_exec, "Allow execute").changed() {
+                    self.cfg.tool_policy.execute = if allow_exec {
+                        ToolDecision::Allow
+                    } else {
+                        ToolDecision::Deny
+                    };
+                }
+                ui.checkbox(
+                    &mut self.cfg.tool_policy.deny_network_commands,
+                    "Block network commands (curl/wget/ssh/nc)",
                 );
 
                 ui.add_space(6.0);

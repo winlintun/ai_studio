@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::agent::sandbox::{ExecutionEnv, ToolPolicyMatrix};
+
 fn default_gguf_port() -> u16 {
     8081
 }
@@ -85,6 +87,12 @@ pub struct AppConfig {
     pub server_max_concurrent: usize,
     /// Optional per-IP rate limit (requests per 60s) in server mode.
     pub server_rate_limit_per_min: Option<u32>,
+    /// Execution environment for `execute` (`host`, `bubblewrap`, `docker`) (v0.8).
+    pub execution_env: ExecutionEnv,
+    /// Docker image used when `execution_env` is `Docker` (v0.8).
+    pub docker_image: String,
+    /// Per-tool authorization policy matrix (v0.8).
+    pub tool_policy: ToolPolicyMatrix,
 }
 
 impl Default for AppConfig {
@@ -109,6 +117,9 @@ impl Default for AppConfig {
             history_tail_lines: 200,
             server_max_concurrent: 4,
             server_rate_limit_per_min: Some(60),
+            execution_env: ExecutionEnv::Host,
+            docker_image: "debian:bookworm-slim".into(),
+            tool_policy: ToolPolicyMatrix::default(),
         }
     }
 }

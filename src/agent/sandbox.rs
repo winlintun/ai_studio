@@ -1,0 +1,198 @@
+//! Linux Execution Environments & Tool Authorization Policy Matrix (v0.8).
+//!
+//! Provides Linux-native `bwrap` (bubblewrap) and `docker` isolated command
+//! builders for `execute`, plus a per-tool authorization policy matrix.
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Execution environment used by `ToolExecutor` for shell commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionEnv {
+    /// Direct host execution (`sh -c`, env-cleared, process-group isolated).
+    #[default]
+    Host,
+    /// Linux `bubblewrap` (`bwrap`) filesystem + network + PID namespace isolation.
+    Bubblewrap,
+    /// Linux `docker run --rm --network=none --read-only --cap-drop=ALL` container.
+    Docker,
+}
+
+impl ExecutionEnv {
+    pub fn label(self) -> &'static str {
+        match self {
+            ExecutionEnv::Host => "Host (sh)",
+            ExecutionEnv::Bubblewrap => "Bubblewrap (bwrap)",
+            ExecutionEnv::Docker => "Docker (isolated)",
+        }
+    }
+}
+
+/// Build the `(program, args)` tuple for running `command` in `env` at `cwd`.
+pub fn build_exec_command(
+    env: ExecutionEnv,
+    cwd: &Path,
+    docker_image: &str,
+    command: &str,
+) -> (String, Vec<String>) {
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    match env {
+        ExecutionEnv::Host => ("sh".into(), vec!["-c".into(), command.into()]),
+        ExecutionEnv::Bubblewrap => {
+            let mut args: Vec<String> = vec![
+                "--unshare-net".into(),
+                "--unshare-pid".into(),
+                "--unshare-uts".into(),
+                "--die-with-parent".into(),
+                "--new-session".into(),
+                "--ro-bind".into(),
+                "/usr".into(),
+                "/usr".into(),
+                "--ro-bind".into(),
+                "/bin".into(),
+                "/bin".into(),
+                "--ro-bind".into(),
+                "/etc".into(),
+                "/etc".into(),
+                "--proc".into(),
+                "/proc".into(),
+                "--dev".into(),
+                "/dev".into(),
+                "--tmpfs".into(),
+                "/tmp".into(),
+                "--bind".into(),
+                cwd_str,
+                "/workspace".into(),
+                "--chdir".into(),
+                "/workspace".into(),
+            ];
+            for lib in ["/lib", "/lib64"] {
+                if Path::new(lib).exists() {
+                    args.push("--ro-bind".into());
+                    args.push(lib.into());
+                    args.push(lib.into());
+                }
+            }
+            args.push("sh".into());
+            args.push("-c".into());
+            args.push(command.into());
+            ("bwrap".into(), args)
+        }
+        ExecutionEnv::Docker => {
+            let image = if docker_image.trim().is_empty() {
+                "debian:bookworm-slim"
+            } else {
+                docker_image.trim()
+            };
+            let mount = format!("{cwd_str}:/workspace:rw");
+            let args = vec![
+                "run".into(),
+                "--rm".into(),
+                "--network=none".into(),
+                "--read-only".into(),
+                "--cap-drop=ALL".into(),
+                "--pids-limit=64".into(),
+                "--tmpfs".into(),
+                "/tmp:rw,noexec,nosuid,size=64m".into(),
+                "-v".into(),
+                mount,
+                "-w".into(),
+                "/workspace".into(),
+                image.into(),
+                "sh".into(),
+                "-c".into(),
+                command.into(),
+            ];
+            ("docker".into(), args)
+        }
+    }
+}
+
+/// Detect which Linux sandbox binaries are installed on `PATH`.
+pub fn detect_available_envs() -> Vec<ExecutionEnv> {
+    let mut envs = vec![ExecutionEnv::Host];
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<_> = std::env::split_paths(&path_var).collect();
+    if dirs.iter().any(|d| d.join("bwrap").is_file()) {
+        envs.push(ExecutionEnv::Bubblewrap);
+    }
+    if dirs.iter().any(|d| d.join("docker").is_file()) {
+        envs.push(ExecutionEnv::Docker);
+    }
+    envs
+}
+
+/// Per-tool authorization decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDecision {
+    #[default]
+    Allow,
+    Deny,
+}
+
+/// Per-tool authorization policy matrix (`security-and-authorization`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolPolicyMatrix {
+    pub read_file: ToolDecision,
+    pub list_dir: ToolDecision,
+    pub write_file: ToolDecision,
+    pub edit_file: ToolDecision,
+    pub execute: ToolDecision,
+    /// When true, blocks common network utilities (`curl`, `wget`, `nc`, `ssh`, `scp`, `rsync`)
+    /// inside `execute`.
+    pub deny_network_commands: bool,
+}
+
+impl Default for ToolPolicyMatrix {
+    fn default() -> Self {
+        Self {
+            read_file: ToolDecision::Allow,
+            list_dir: ToolDecision::Allow,
+            write_file: ToolDecision::Allow,
+            edit_file: ToolDecision::Allow,
+            execute: ToolDecision::Allow,
+            deny_network_commands: false,
+        }
+    }
+}
+
+impl ToolPolicyMatrix {
+    /// Validate whether `tool_name` with `args` is permitted under this policy.
+    pub fn check_tool(&self, tool_name: &str, args: &Value) -> Result<(), String> {
+        let decision = match tool_name {
+            "read_file" => self.read_file,
+            "list_dir" => self.list_dir,
+            "write_file" => self.write_file,
+            "edit_file" => self.edit_file,
+            "execute" => self.execute,
+            _ => ToolDecision::Allow,
+        };
+        if decision == ToolDecision::Deny {
+            return Err(format!("tool `{tool_name}` denied by authorization policy"));
+        }
+        if tool_name == "execute" && self.deny_network_commands {
+            if let Some(cmd) = args.get("command").and_then(Value::as_str) {
+                let lower = cmd.to_lowercase();
+                let tokens: Vec<&str> = lower
+                    .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')'))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                for net_bin in [
+                    "curl", "wget", "nc", "ncat", "ssh", "scp", "rsync", "telnet",
+                ] {
+                    if tokens.contains(&net_bin) {
+                        return Err(format!(
+                            "network command `{net_bin}` blocked by authorization policy"
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

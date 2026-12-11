@@ -35,7 +35,7 @@
 | `data-import` | Import local Markdown/JSON/log files into workspace knowledge base |
 | `code-security`, `better-harness`, `qoder-help` | Built-in security audit checklist, TDD harness runner, and in-app Help / Shortcuts modal |
 
-### v0.8 — Linux Sandboxes, Execution Environments & Automations
+### v0.8 — Linux Sandboxes, Execution Environments & Automations (DONE)
 | Qoder Reference | Linux `ai-studio-agent` Design |
 |---|---|
 | `terminal-and-sandbox`, `execution-environments` | Linux-native `bwrap` (bubblewrap) / Docker isolated execution environment for `execute` |

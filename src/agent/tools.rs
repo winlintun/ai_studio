@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::agent::sandbox::{build_exec_command, ExecutionEnv, ToolPolicyMatrix};
 use crate::provider::ToolSpec;
 use serde_json::{json, Value};
 
@@ -73,6 +74,12 @@ pub struct ToolExecutor {
     pub command_allowlist: Vec<String>,
     /// When true, destructive commands are denied unless explicitly approved.
     pub block_destructive: bool,
+    /// Execution environment for `execute` (v0.8: Host / Bubblewrap / Docker).
+    pub execution_env: ExecutionEnv,
+    /// Docker image used when `execution_env == ExecutionEnv::Docker`.
+    pub docker_image: String,
+    /// Per-tool authorization policy matrix (v0.8).
+    pub tool_policy: ToolPolicyMatrix,
 }
 
 impl ToolExecutor {
@@ -84,6 +91,9 @@ impl ToolExecutor {
             max_input_bytes: 16 * 1024 * 1024,
             command_allowlist: Vec::new(),
             block_destructive: false,
+            execution_env: ExecutionEnv::Host,
+            docker_image: "debian:bookworm-slim".into(),
+            tool_policy: ToolPolicyMatrix::default(),
         }
     }
 
@@ -253,6 +263,9 @@ impl ToolExecutor {
 
     /// Execute one tool by name; returns a textual result for the model.
     pub async fn execute(&self, name: &str, args: &Value) -> Result<String, ToolError> {
+        if let Err(reason) = self.tool_policy.check_tool(name, args) {
+            return Err(ToolError::CommandDenied(reason));
+        }
         match name {
             "read_file" => {
                 let path = self.resolve(arg_str(args, "path")?)?;
@@ -348,9 +361,10 @@ impl ToolExecutor {
                 let command = arg_str(args, "command")?;
                 self.check_command_policy(command)?;
                 let cwd = self.root.canonicalize()?;
-                let mut cmd = tokio::process::Command::new("sh");
-                cmd.arg("-c")
-                    .arg(command)
+                let (program, exec_args) =
+                    build_exec_command(self.execution_env, &cwd, &self.docker_image, command);
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.args(exec_args)
                     .current_dir(&cwd)
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped())

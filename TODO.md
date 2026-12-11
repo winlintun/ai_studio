@@ -83,5 +83,5 @@ right now GGUF + HF exist as tested library code but have no UI.
   - **v0.5 (Done):** Multi-task sidebar (`TaskStore`), `Ask`/`Plan`/`Agent`/`Goal` modes, `@file` mention injection, one-click context compaction
   - **v0.6 (Done):** File viewer (`+ Attach @file`), Git review & local commit panel, App snapshots (save/restore), Task monitor
   - **v0.7 (Done):** Repo Wiki, Knowledge cards/base, Persistent memory, Data import, Code security & Help modal
-  - **v0.8:** Linux `bwrap`/Docker sandbox execution environments, Authorization policy matrix, Automations & Forge workers
+  - **v0.8 (Done):** Linux `bwrap`/Docker sandbox execution environments, Authorization policy matrix, Automations & Forge workers
   - **v0.9:** Local Browser / Linux Computer Use, Canvas / Sites / Presentations preview
