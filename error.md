@@ -425,3 +425,142 @@ S-1 traversal (3), B-1 (2), B-7 orphan (1), B-2 (1), B-4 (1), A-1 (2), A-2 (1), 
 S-7 (TOCTOU/cap-std), P-2/P-3 (context budget & clone churn), true token streaming, per-IP rate limits, history rotation, command allow-list, GGUF/HF GUI wiring, model picker, JSON tool-call fallback, GUI cancel/new-chat/multiline.
 
 *End of Round 3 fix log — GLM-5.3.*
+
+---
+
+# Round 4 — Re-check Audit (v0.3): Security / Bugs / Errors / Performance / API
+
+**Auditor:** Qoder Desktop Agent · **Date:** 2026-12-11
+**Baseline:** committed `HEAD` = `fee79fb` (`Cargo.toml` 0.2.0, feature commits labeled v0.3, **101 tests** green, clippy/fmt clean). Mid-audit the v0.4 commit **`5b62570`** landed; it was spot-checked in §8. Both HIGH findings (N-1, N-2) still reproduce on `5b62570`, where the full suite is green (**108 tests**).
+**Method:** full re-read of `src/` + `tests/`, plus live reproduction of both HIGH findings with temporary integration tests run in an isolated `git worktree` at `HEAD` (so the main tree's in-progress work was never touched). Probes were deleted after verification; the only change left by this audit is this section.
+
+## 1. Round 3 fix-log re-verification
+
+- **S-4 constant-time key compare** — ✅ holds (`subtle`-style fold in `auth_ok`).
+- **S-5 secret redaction** — ✅ holds for env-style `NAME=…`, `Bearer …`, `sk-…`, PEM blocks; coverage gaps in S-10.
+- **B-1 bounded file read** — ✅ holds for `read_file` (`take(cap+1)`) and `execute` pipes (`read_bounded`); `edit_file` was missed → N-7.
+- **B-2 lenient history parsing** — ✅ holds (`parse_lines_lenient` skips torn lines).
+- **B-4 tool-call linkage** — ✅ holds (`tool_call_id` persisted and restored).
+- **B-5 atomic writes** — ✅ holds (temp → fsync → rename); metadata caveat → N-8.
+- **B-6 failed-turn rollback** — ✅ holds (`Failed` pops the trailing user message).
+- **B-7 process-group kill** — ✅ holds on the timeout path (`process_group(0)` + `killpg`); not on the UI-cancel path → N-4.
+- **B-8 unique tool-call ids** — ✅ holds.
+- **B-10 whole-run restore** — ✅ holds (`drain(0..first_user)`).
+- **A-1 multi-part content** — ✅ holds (text parts concatenated, other types → 400); but see N-1 for `null`.
+- **A-2 OpenAI-shaped errors** — ✅ holds.
+- **A-4 sampling parameters forwarded** — ❌ **ineffective** (the fix wired the wrong wire shape) → N-3.
+- **A-5 model validation** — ✅ holds (bad model → 404; empty configured list = accept-any by design).
+- **A-6 role mapping / empty conversation** — ✅ holds.
+- **A-7 HF size verification** — ✅ partial (size checked, file removed on mismatch; no checksum — still acknowledged backlog).
+- **A-3 real streaming in server mode** — ⚠ acknowledged as buffered; still true → N-9.
+- **P-2 / P-3** — acknowledged deferred, unchanged.
+
+## 2. New findings — HIGH
+
+*Line numbers below are from `fee79fb`; `5b62570` shifts `server/` by ~+44 lines and `tools.rs` by ~+79. N-1/N-2 code is otherwise unchanged there.*
+
+### N-1 [HIGH · API regression] `"content": null` is rejected with HTTP 400
+**Where:** `src/server/mod.rs:140-157` (`content_to_string`), used at `src/server/mod.rs:173` (`let content = content_to_string(m)?;`).
+**Problem:** OpenAI clients send `"content": null` on assistant messages that carry `tool_calls` — this is the canonical second leg of any tool loop. `content_to_string` matches only `String`/`Array` and returns `None` for `null` (and for a missing key), so `convert_request` bails and the endpoint answers **400**. Verified: probe posted `[user, assistant(content:null, tool_calls), tool]` and got `400` where `200` is expected. Any external client (Continue, Cline, LiteLLM, the OpenAI SDK) will fail on the first tool round-trip against server mode.
+**Fix:** map `Value::Null` and a missing `content` to `Some(String::new())`; keep rejecting unsupported multi-part entries. Add the probe as a permanent regression test in `tests/server.rs`.
+
+### N-2 [HIGH · silent data loss] `load_tail` fails when the 256 KiB window starts mid-UTF-8
+**Where:** `src/agent/history.rs:67-95` (seek to `size - 256 KiB`, then `read_to_string` at `:83`); consumed at `src/app/mod.rs:171` (`load_tail(...).unwrap_or_default()`).
+**Problem:** seeking to a fixed byte offset can land inside a multi-byte character. Burmese/Chinese assistant output makes this likely in practice. `read_to_string` then returns `InvalidData`, `load_tail` returns `Err`, and the app silently starts with an empty chat/transcript **and `run_counter = 0`** (`history::max_run_id` of an empty list). The next runs reuse `run_id`s that already exist in the append-only file, breaking restore grouping and any future compaction. Verified: probe wrote a file whose `size - 262144` offset is the second byte of `名`; `load_tail` returned `Err` where `Ok` was required.
+**Fix:** read raw bytes, and when `start > 0` skip through the first `b'\n'`; decode the remainder with `String::from_utf8_lossy` (or `from_utf8` with lossy fallback). Keep `NotFound → Ok(vec![])`. Add a boundary test with a multibyte char straddling the window.
+
+## 3. Bugs / correctness — MEDIUM
+
+- **N-3 [MEDIUM · API] Ollama sampling parameters are at the wrong level and are ignored.** `src/provider/ollama.rs:96-119` puts `temperature`/`top_p`/`num_predict`/`stop` at the request root. Ollama reads them from `"options": { … }`; top-level keys are ignored silently. `tests/provider_ollama.rs:144` asserts the wrong shape, so the suite locks the bug in. Fix: nest under `options`, keep `model`/`messages`/`stream`/`tools` top-level, update the test to assert `body["options"]["temperature"]`.
+- **N-4 [MEDIUM · process leak] Cancelling during `execute` kills only the direct child.** `src/agent/tools.rs` sets `kill_on_drop(true)` (line 244 in HEAD), which SIGKILLs the direct child when the future is dropped, but the `killpg` hardening lives only in the timeout branch (`:346`/`:351`). Cancelling via `src/app/mod.rs:311-325` drops the future, so grandchildren of `sh -c` / build tools survive. Fix: store the pgid and kill it from a drop guard, or run `execute` in a spawned task driven by a cancellation token that calls `kill_process_group`.
+- **N-5 [MEDIUM · UX/exit hang] Shutdown can block for up to 30 s.** `stop_gguf_sync` (`src/app/mod.rs:630-636`) uses `rt.block_on` on the launcher mutex, but `start_gguf_launcher` holds that mutex across `wait_ready(… 30 s)` (`:636-650`). `Drop`/`on_exit` therefore freezes the window until readiness resolves. Fix: don't hold the mutex across `wait_ready` (publish the launcher, or use a separate readiness state), and bound `stop` with a short timeout.
+- **N-6 [MEDIUM · wrong-backend] `wait_ready` accepts a foreign service.** `src/provider/gguf.rs:132-153` returns `Ok` on any 200 from `/health`; it never checks that the spawned child is alive or owns the port. If `llama-server` fails to bind because the port is taken by another service that answers 200, the app reports the GGUF backend "ready" and routes prompts to the wrong endpoint. Fix: call `child.try_wait()` on every poll and fail if it exited; optionally require a llama.cpp-specific health payload.
+- **N-7 [MEDIUM · OOM] `edit_file` reads the whole file unbounded.** `src/agent/tools.rs:202` uses `read_to_string` with no cap (B-1 fixed only `read_file`). A multi-GB file OOMs the process. Fix: check metadata size first and reject above a cap (e.g. 8–16 MiB), or stream with a cap.
+- **N-8 [MEDIUM · correctness] `write_atomic` drops file permissions and shares temp names.** `src/agent/tools.rs:362-370`: `File::create` yields `0666 & ~umask` (typically `0644`), so editing a `0600` or `0755` file silently widens/narrows it; `"<path>.<pid>.tmp"` collides for concurrent writes to the same path. Fix: create the temp with `O_EXCL` and a random suffix, copy the source file's mode onto the temp before `rename`.
+- **N-9 [MEDIUM · server] Streamed responses are fully buffered.** `src/server/mod.rs:331-397` collects every delta into `Vec<String>` and then builds one SSE string. Client-visible latency equals full generation time, memory is doubled, and live cadence is lost. This is the acknowledged A-3 item, restated because README/commits advertise "true token streaming" while server mode does not. Fix: `mpsc` + `Body::from_stream`, flush per delta.
+
+## 4. Security findings
+
+- **S-9 [LOW] `/health` is unauthenticated** (`src/server/mod.rs:50`). Acceptable for liveness, but it advertises server presence on a LAN bind. Document the choice or return a minimal no-body response.
+- **S-10 [LOW] Redaction coverage gaps.** `redact_secrets` (`src/agent/history.rs:249+`) misses `Basic <b64>`, `hf_…`, `ghp_…`, AWS `AKIA…`, Slack `xoxb-…`, and URL query keys (`?key=…`, `?token=…`). These can reach `history.jsonl`. Add patterns + tests.
+- **S-11 [LOW] HF cache-key collision and zero-byte trust.** `src/provider/hf.rs:86-91`: `repo.replace('/', "--")` maps both `a/b` and `a--b` to the same directory. `download_if_missing` (`:215`) also treats any existing file, including a 0-byte one, as complete. Fix: percent-encode `/` (or hash the repo id) and reject `len == 0` before reporting "cached".
+
+## 5. Performance
+
+- **P-8 [LOW] `trim_to_budget` is O(n²)** — recomputes the entire transcript's token count inside the per-message loop (now committed, `src/agent/runner.rs:327-353`). Maintain a running total and subtract on replace.
+- **P-9 [LOW] Model-list failures are invisible.** `refresh_models` returns `Err`, but `drain_events` (`src/app/mod.rs:593-597`) just clears the list — "backend down" looks identical to "no models". Surface a status line once, not per poll.
+- **P-10 [LOW] `apply_settings` misses key-only server changes.** `server_changed` is computed (`src/app/mod.rs:742-747`) **before** the edited API key is applied (`:828-829`), so changing only the key never triggers the "restart to apply" notice.
+
+## 6. Other low-severity / housekeeping
+
+- **L-1** `execute` uses `PATH=/usr/local/bin:/usr/bin:/bin`; toolchains installed via `~/.cargo/bin`, `nvm`, `~/.local/bin` are invisible (deliberate hardening — document, or make it configurable).
+- **L-2** `execute` can take up to 2× `command_timeout`: after the cap is hit it kills, then waits with a second full timeout (`src/agent/tools.rs:353`); `[exit killed]` is also printed on a `wait()` error.
+- **L-3** `read_bounded` sets `hit_cap` when the output is **exactly** `cap` bytes, so `[output truncated]` appears with nothing truncated (`src/agent/tools.rs:397-405`).
+- **L-4** `main.rs:25` (`AppConfig::load(...).unwrap_or_default()`) silently discards a malformed config — including `server_enabled`/API key — with no user-visible warning. Surface the parse error.
+- **L-5** Invalid JSON in a `tool_calls[].function.arguments` string is silently replaced with `{}` (`src/server/mod.rs:207-210`), producing confusing empty-argument tool errors.
+- **L-6** Streamed OpenAI tool calls default missing `index` to 0 (`src/provider/openai.rs:231`), merging parallel calls into one slot.
+- **L-7** New Chat is session-only: `new_chat` clears the transcript but the next launch reloads old turns from `history.jsonl` (`src/app/mod.rs:392-409`). Clarify whether "new chat" should start a new run boundary marker.
+- **L-8** Version says `0.2.0` while commits advertise v0.3/v0.4, and `AGENTS.md` says "91 tests" while `fee79fb` has **101** and `5b62570` has **108**. Bump/refresh both.
+
+## 7. Test gaps
+
+1. Server: assistant message with `content: null` + `tool_calls` (N-1) — currently absent.
+2. History: `load_tail` with a multibyte character straddling the 256 KiB offset (N-2) — currently absent.
+3. Ollama: assert sampling params under `options` (N-3) — current test asserts the wrong shape.
+4. Cancel: `execute` descendant processes are gone after cancel (N-4).
+5. GGUF: `wait_ready` fails when the child has exited / port is foreign (N-6).
+6. `edit_file` rejects files above the size cap (N-7); `write_atomic` preserves the original mode (N-8).
+
+## 8. v0.4 commit spot-check (`5b62570`)
+
+The uncommitted v0.4 work seen at audit start landed mid-session. Its suite is green (108 tests); the following is a spot-check of the new code only, not a full audit.
+
+- **D-1 [MEDIUM · false sense of safety] Destructive-command gate is a bypassable substring heuristic.** `is_command_destructive` (`src/agent/tools.rs:29-48`) misses `rm -r -f`, `rm --recursive --force`, `find . -delete`, `truncate -s 0`, `dd of=`, and false-positives on `"sudo "` inside quoted text. `command_allowlist` (`check_command_policy`, `:76-108`) blocks `;`/`&&`/`||`/`|`/backtick/`$(`/newline but still allows redirection (`echo x > /tmp/out`) and absolute paths — consistent with "execute is NOT sandboxed", but it must be documented as a nudge, not a security boundary.
+- **D-2 [LOW] Server rate limit is hardcoded.** `rate_limit_per_min: Some(60)` in `src/main.rs:55` is not in `AppConfig` or the settings UI; the window is fixed 60 s and the 429 has no `Retry-After`. Note the limiter trusts `ConnectInfo` in production (`serve` wires it), so `X-Forwarded-For` spoofing does not bypass it — the header fallback only applies to direct `router()` users in tests.
+- **D-3 [LOW] `O_NOFOLLOW` was added only to `read_file`.** `edit_file` (`src/agent/tools.rs:278`) still opens without it — same TOCTOU/swapped-symlink window as N-7.
+- **D-4 [LOW] History rotation is dead surface.** `rotated_path` / `compact_to_new_file` (`src/agent/history.rs:188-220`) are implemented and tested but never called by the app.
+- **D-5:** defaults keep both new gates off (`block_destructive: false`, empty allow-list). Also: `P-8` (O(n²) `trim_to_budget`) now ships as committed code; and any code that reassigns `cfg.*` before `server_changed` is computed keeps producing P-10-style false negatives.
+
+## 9. Suggested fix order
+
+1. **N-1** and **N-2** — both are silent/visible breakage in normal use; small, well-scoped patches with tests.
+2. **N-3**, **N-4**, **N-6** — correctness of tool/LLM paths.
+3. **N-7**, **N-8**, **N-9** — resource safety and honest streaming.
+4. **N-5**, **P-9**, **P-10**, **L-4** — UX/ops.
+5. **D-1**, **S-9**, **S-10**, **S-11**, **D-2…D-4**, **L-1…L-8** — hardening/housekeeping (document D-1 as a heuristic, not a boundary).
+
+*End of Round 4 re-check — Qoder Desktop Agent.*
+
+
+---
+
+## Fix Log — Round 4 (修復日誌 — 2026-12-11)
+
+> Fixed by **Antigravity (with `code-security` skill)** + prior in-tree Round 4 fixes. Round 4 audit text above is untouched (append-only). All behavioral fixes verified with TDD (`cargo test` = **119/119 PASS**, `cargo clippy --all-targets -- -D warnings` = 0 warnings, `cargo fmt --check` = clean).
+
+### HIGH & MEDIUM fixes
+- **N-1 `"content": null` rejected with 400** — ✅ FIXED. `content_to_string` in `src/server/mod.rs` maps `None | Some(Value::Null)` to `Some(String::new())`; regression test `null_content_with_tool_calls_is_accepted`.
+- **N-2 `load_tail` fails mid-UTF-8** — ✅ FIXED. `src/agent/history.rs` reads raw bytes, skips through first `b'\n'` when `start > 0`, and decodes lossily; regression test `load_tail_survives_multibyte_at_window_boundary`.
+- **N-3 Ollama sampling params at wrong level** — ✅ FIXED. `src/provider/ollama.rs` nests `temperature`/`top_p`/`num_predict`/`stop` under `"options": { ... }`; test updated in `tests/provider_ollama.rs`.
+- **N-4 Cancel kills only direct child** — ✅ FIXED. `GroupGuard` drop guard in `src/agent/tools.rs` sends `SIGKILL` to `-pgid` when future is dropped; regression test `cancel_kills_descendant_processes`.
+- **N-5 Shutdown blocks up to 30s** — ✅ FIXED. `start_gguf_launcher` releases mutex before `wait_until_ready`, and `stop_gguf_sync` uses a 2s lock timeout (`src/app/mod.rs`).
+- **N-6 `wait_ready` accepts foreign service** — ✅ FIXED. `GgufLauncher::wait_until_ready` checks `child.try_wait()` on every poll and returns `GgufError::ChildExited`; regression test `wait_until_ready_fails_when_child_exits`.
+- **N-7 `edit_file` unbounded read** — ✅ FIXED. `ToolExecutor::max_input_bytes` (default 16 MiB) checked before reading; regression test `edit_file_rejects_oversized_file`.
+- **N-8 `write_atomic` drops permissions / collides** — ✅ FIXED. Uses unique `<pid>.<seq>.tmp` with `create_new(true)` (`O_EXCL`), preserves original Unix mode, and removed unused `OpenOptionsExt` import warning; regression test `write_atomic_preserves_file_mode`.
+- **N-9 Server SSE true streaming** — Documented remaining architectural item (requires `Body::from_stream` / `futures_core::Stream`).
+
+### Security, Performance & Low-severity fixes
+- **S-10 Redaction coverage** — ✅ FIXED. `redact_secrets` covers `Basic`, `hf_`, `ghp_`, `AKIA`, `xoxb-`, and URL query tokens (`redact_covers_common_token_families`).
+- **S-11 HF cache collision & 0-byte trust** — ✅ FIXED. Percent-encodes `%` and `/` in repo cache key and refuses to treat 0-byte files as cached (`hf_cache_key_has_no_repo_collision`, `zero_byte_existing_file_is_not_trusted`).
+- **D-1 Command safety heuristics** — ✅ HARDENED + DOCUMENTED. Expanded `is_command_destructive` (`rm -r -f`, `rm --recursive`, `find -delete`, `truncate -s`, `dd of=`), blocked `>` / `<` redirection under `command_allowlist`, and documented it as a convenience nudge (not a security boundary).
+- **D-2 Server 429 `Retry-After`** — ✅ FIXED. `429 Too Many Requests` now sets `Retry-After: 60`.
+- **D-3 `O_NOFOLLOW` on `edit_file`** — ✅ FIXED. `edit_file` now opens with `O_NOFOLLOW` matching `read_file`.
+- **P-8 O(n²) `trim_to_budget`** — ✅ FIXED. Replaced per-iteration full recount with O(n) running token total (`src/agent/runner.rs`).
+- **P-9 Invisible model-list failure** — ✅ FIXED. Surfaces status line once on error (`src/app/mod.rs`).
+- **P-10 Key-only server change missed** — ✅ FIXED. `server_changed` is now computed *after* applying `edit_server_api_key` (`src/app/mod.rs`).
+- **L-3 Exact-cap truncation** — ✅ FIXED (`execute_exact_cap_output_is_not_marked_truncated`).
+- **L-4 Malformed config warning** — ✅ FIXED. `src/main.rs` logs a clear warning to stderr before falling back to defaults.
+- **L-5 Invalid tool arguments JSON** — ✅ FIXED (`invalid_tool_arguments_json_is_rejected`).
+- **L-6 Missing SSE tool_call `index`** — ✅ FIXED. Falls back to array position instead of hardcoding `0` (`src/provider/openai.rs`).
+
+*End of Round 4 fix log — Antigravity.*

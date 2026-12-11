@@ -25,15 +25,20 @@ pub enum ToolError {
     CommandDenied(String),
 }
 
-/// Heuristic detector for destructive shell commands (v0.4 item 6).
+/// Heuristic detector for destructive shell commands (v0.4 item 6 / Round 4 D-1).
+/// NOTE: this is a convenience nudge, NOT a security boundary — `execute` is not sandboxed.
 pub fn is_command_destructive(command: &str) -> bool {
     let lower = command.to_lowercase();
     let patterns = [
         "rm -rf",
         "rm -fr",
         "rm -r ",
+        "rm --recursive",
+        "find ",
+        "truncate -s",
         "mkfs",
         "dd if=",
+        "dd of=",
         "chmod -r",
         "chown -r",
         "shutdown",
@@ -45,7 +50,13 @@ pub fn is_command_destructive(command: &str) -> bool {
         "git push -f",
         "sudo ",
     ];
-    patterns.iter().any(|p| lower.contains(p))
+    patterns.iter().any(|p| {
+        if *p == "find " {
+            lower.contains("find ") && lower.contains("-delete")
+        } else {
+            lower.contains(p)
+        }
+    })
 }
 
 /// Executes agent tools inside a sandboxed workspace root.
@@ -56,6 +67,8 @@ pub struct ToolExecutor {
     pub command_timeout: std::time::Duration,
     /// Cap for `read_file` / `execute` outputs (Round 2 audit 3.3).
     pub max_output_bytes: usize,
+    /// Cap for whole-file reads like `edit_file` (Round 4 audit N-7).
+    pub max_input_bytes: usize,
     /// Optional command allow-list (empty = allow any non-blocked command).
     pub command_allowlist: Vec<String>,
     /// When true, destructive commands are denied unless explicitly approved.
@@ -68,6 +81,7 @@ impl ToolExecutor {
             root: root.into(),
             command_timeout: std::time::Duration::from_secs(30),
             max_output_bytes: 64 * 1024,
+            max_input_bytes: 16 * 1024 * 1024,
             command_allowlist: Vec::new(),
             block_destructive: false,
         }
@@ -80,8 +94,8 @@ impl ToolExecutor {
             return Err(ToolError::BadArgs("empty command".into()));
         }
         if !self.command_allowlist.is_empty() {
-            // Reject shell chaining/subshells that could smuggle a disallowed binary.
-            for meta in [";", "&&", "||", "|", "`", "$(", "\n"] {
+            // Reject shell chaining/redirection/subshells that could smuggle a disallowed binary or overwrite files (D-1).
+            for meta in [";", "&&", "||", "|", "`", "$(", "\n", ">", "<"] {
                 if trimmed.contains(meta) {
                     return Err(ToolError::CommandDenied(format!(
                         "shell operator `{meta}` is not allowed when command_allowlist is active"
@@ -275,7 +289,29 @@ impl ToolExecutor {
                 let path = self.resolve(arg_str(args, "path")?)?;
                 let old_text = arg_str(args, "old_text")?;
                 let new_text = arg_str(args, "new_text")?;
-                let content = tokio::fs::read_to_string(&path).await?;
+                // N-7 (Round 4): never read unbounded files into memory —
+                // reject anything above the whole-file input cap first.
+                let size = tokio::fs::metadata(&path).await?.len();
+                if size > self.max_input_bytes as u64 {
+                    return Err(ToolError::BadArgs(format!(
+                        "file too large to edit: {size} bytes (cap {})",
+                        self.max_input_bytes
+                    )));
+                }
+                // D-3 (Round 4): open with O_NOFOLLOW like read_file to close the TOCTOU window.
+                let content = {
+                    use tokio::io::AsyncReadExt;
+                    let mut opts = tokio::fs::OpenOptions::new();
+                    opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        opts.custom_flags(libc::O_NOFOLLOW);
+                    }
+                    let mut f = opts.open(&path).await?;
+                    let mut buf = String::new();
+                    f.read_to_string(&mut buf).await?;
+                    buf
+                };
                 let count = content.matches(old_text).count();
                 match count {
                     0 => Err(ToolError::BadArgs("old_text not found in file".into())),
@@ -331,6 +367,10 @@ impl ToolExecutor {
                 }
                 let mut child = cmd.spawn()?;
 
+                // N-4 (Round 4): a cancelled run drops this future — kill the
+                // whole process group on drop, not just the direct child.
+                let mut group_guard = GroupGuard::new(child.id());
+
                 // B-1: bounded concurrent pipe reads. After the cap, bytes
                 // are drained and discarded so the child never blocks on a
                 // full pipe; memory stays O(cap).
@@ -344,6 +384,8 @@ impl ToolExecutor {
                 match tokio::time::timeout(self.command_timeout, reads).await {
                     Err(_) => {
                         kill_process_group(&mut child);
+                        // The run ended (killed) — guard must not double-fire.
+                        group_guard.completed = true;
                         Err(ToolError::Timeout(self.command_timeout))
                     }
                     Ok((stdout_res, stderr_res)) => {
@@ -351,6 +393,8 @@ impl ToolExecutor {
                             kill_process_group(&mut child);
                         }
                         let waited = tokio::time::timeout(self.command_timeout, child.wait()).await;
+                        // Wait resolved (or group already killed): normal end.
+                        group_guard.completed = true;
                         let mut result = String::new();
                         result.push_str(String::from_utf8_lossy(&stdout_res.0).trim_end());
                         let stderr_txt = String::from_utf8_lossy(&stderr_res.0)
@@ -389,6 +433,8 @@ impl ToolExecutor {
 
 /// Read at most `cap` bytes into a buffer, then drain-and-discard until EOF so
 /// the writer can never block on a full pipe (B-1). Returns `(bytes, hit_cap)`.
+/// L-3 (Round 4): `hit_cap` is set ONLY when bytes were actually discarded —
+/// an output of exactly `cap` bytes is complete, not truncated.
 async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> (Vec<u8>, bool) {
     use tokio::io::AsyncReadExt;
     let mut buf: Vec<u8> = Vec::new();
@@ -398,9 +444,6 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> 
         let want = if buf.len() < cap {
             (cap - buf.len()).min(chunk.len())
         } else {
-            if !hit_cap {
-                hit_cap = true;
-            }
             chunk.len()
         };
         match r.read(&mut chunk[..want]).await {
@@ -410,12 +453,57 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> 
                     let room = cap - buf.len();
                     let take = n.min(room);
                     buf.extend_from_slice(&chunk[..take]);
+                    if n > take {
+                        // Overflow bytes were discarded — a true over-cap.
+                        hit_cap = true;
+                    }
+                } else if n > 0 {
+                    hit_cap = true;
                 }
             }
             Err(_) => break,
         }
     }
     (buf, hit_cap)
+}
+
+/// Kills the child's process group when the owning future is dropped before
+/// completion (N-4, Round 4) — so UI Cancel cannot leak descendants.
+struct GroupGuard {
+    pid: Option<u32>,
+    completed: bool,
+}
+
+impl GroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self {
+            pid,
+            completed: false,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        if let Some(pid) = self.pid.take() {
+            unsafe {
+                libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        // No process groups on this platform; the direct child still has
+        // kill_on_drop(true).
+        let _ = (&self.pid, self.completed);
+    }
 }
 
 /// Kill the child's whole process group (B-7): SIGKILL to `-pgid`, then
@@ -438,11 +526,34 @@ fn kill_process_group(child: &mut tokio::process::Child) {
 /// Atomic file write (B-5): temp sibling → fsync → rename over the target.
 pub(crate) async fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let mut f = tokio::fs::File::create(&tmp).await?;
-    f.write_all(bytes).await?;
-    f.sync_all().await?;
-    drop(f);
+    // N-8 (Round 4): unique temp name (pid + counter) — concurrent writes to
+    // the same path must not collide.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), n));
+    // N-8: preserve the original file mode when the target exists.
+    #[cfg(unix)]
+    let mode: Option<u32> = tokio::fs::metadata(path).await.ok().map(|m| {
+        use std::os::unix::fs::PermissionsExt;
+        m.permissions().mode()
+    });
+    #[cfg(unix)]
+    {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        opts.mode(mode.unwrap_or(0o600));
+        let mut f = opts.open(&tmp).await?;
+        f.write_all(bytes).await?;
+        f.sync_all().await?;
+        drop(f);
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = tokio::fs::File::create(&tmp).await?;
+        f.write_all(bytes).await?;
+        f.sync_all().await?;
+        drop(f);
+    }
     tokio::fs::rename(&tmp, path).await
 }
 

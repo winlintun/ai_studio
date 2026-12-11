@@ -15,6 +15,10 @@ pub enum GgufError {
     NotReady(Duration),
     #[error("no llama.cpp server binary found (looked for lu-llama-server, llama-server)")]
     BinaryNotFound,
+    /// N-6 (Round 4): the spawned server process exited before becoming
+    /// ready — whatever answers on the port is NOT our backend.
+    #[error("server process exited before becoming ready")]
+    ChildExited,
 }
 
 /// Auto-detect a llama.cpp server binary on `PATH` (`lu-llama-server` → `llama-server`).
@@ -125,6 +129,39 @@ impl GgufLauncher {
     /// Whether a server process is running.
     pub fn is_running(&self) -> bool {
         self.child.is_some()
+    }
+
+    /// Like the free [`wait_ready`], but also fails fast when the spawned
+    /// server process has already exited (Round 4 audit N-6) — a foreign
+    /// service on the port must not be reported as our backend.
+    pub async fn wait_until_ready(&mut self, timeout: Duration) -> Result<(), GgufError> {
+        let base = self.base_url();
+        let http = reqwest::Client::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // Fail fast: our child must still be alive.
+            if let Some(child) = self.child.as_mut() {
+                match child.try_wait() {
+                    Ok(Some(_status)) => return Err(GgufError::ChildExited),
+                    Ok(None) => {}
+                    Err(_) => return Err(GgufError::ChildExited),
+                }
+            }
+            let attempt = tokio::time::timeout(
+                Duration::from_millis(500),
+                http.get(format!("{}/health", base.trim_end_matches('/')))
+                    .send(),
+            );
+            if let Ok(Ok(resp)) = attempt.await {
+                if resp.status().is_success() {
+                    return Ok(());
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(GgufError::NotReady(timeout));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 }
 

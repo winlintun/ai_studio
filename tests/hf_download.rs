@@ -261,3 +261,42 @@ async fn download_if_missing_skips_when_already_cached() {
     assert_eq!(prog.downloaded, 12);
     assert_eq!(prog.total, Some(12));
 }
+
+// ---- Round 4 audit fix (S-11) -------------------------------------------------
+
+#[test]
+fn hf_cache_key_has_no_repo_collision() {
+    // S-11: `a/b` and `a--b` must not map to the same cache directory.
+    let dir = tempfile::tempdir().unwrap();
+    let dl = HfDownloader::new(dir.path().to_path_buf());
+    assert_ne!(
+        dl.target_path("a/b", "m.gguf"),
+        dl.target_path("a--b", "m.gguf"),
+        "distinct repo ids must have distinct cache keys"
+    );
+}
+
+#[tokio::test]
+async fn zero_byte_existing_file_is_not_trusted() {
+    // S-11: a 0-byte leftover must not count as a completed download.
+    let payload: Arc<Vec<u8>> = Arc::new(vec![9u8; 32]);
+    let base = spawn_hf_mock("test/zero", "m.gguf", payload.clone()).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dl = HfDownloader::new(dir.path().to_path_buf()).with_base_url(base);
+    let target = dl.target_path("test/zero", "m.gguf");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"").unwrap(); // 0-byte leftover
+
+    let (tx, _rx) = mpsc::channel(8);
+    let (path, cached) = dl
+        .download_if_missing("test/zero", "m.gguf", tx)
+        .await
+        .expect("download should proceed");
+    assert!(!cached, "0-byte file must not be reported as cached");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        *payload,
+        "real payload must replace the leftover"
+    );
+}

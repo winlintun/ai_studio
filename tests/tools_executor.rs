@@ -425,8 +425,108 @@ fn is_command_destructive_flags_risky_commands() {
     use ai_studio_agent::agent::tools::is_command_destructive;
 
     assert!(is_command_destructive("rm -rf ./target"));
+    assert!(is_command_destructive("rm -r -f ./target"));
+    assert!(is_command_destructive("rm --recursive --force ./target"));
+    assert!(is_command_destructive("find . -delete"));
+    assert!(is_command_destructive("truncate -s 0 Cargo.toml"));
+    assert!(is_command_destructive("dd of=/dev/sda"));
     assert!(is_command_destructive("git reset --hard HEAD~1"));
     assert!(is_command_destructive("sudo apt remove curl"));
     assert!(!is_command_destructive("cargo test"));
     assert!(!is_command_destructive("ls -la"));
+}
+
+// ---- Round 4 audit fixes (N-4, N-7, N-8, L-3) -------------------------------
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_kills_descendant_processes() {
+    // N-4: dropping the execute future (UI Cancel) must kill the whole group.
+    let (mut exe, _dir) = executor_in_tempdir();
+    exe.command_timeout = std::time::Duration::from_secs(30); // no timeout kill
+
+    let args = json!({"command": "sleep 63 & wait"});
+    // Box::pin OWNS the future — dropping it drops `execute` mid-run,
+    // which is what a UI Cancel does.
+    let mut fut = Box::pin(exe.execute("execute", &args));
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(400), fut.as_mut()).await;
+    drop(fut);
+
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let probe = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("ps -eo args | grep -c '[s]leep 63' || true")
+        .output()
+        .unwrap();
+    let count: u32 = String::from_utf8_lossy(&probe.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(1);
+    assert_eq!(count, 0, "cancel must kill descendants of `sh -c`");
+}
+
+#[tokio::test]
+async fn edit_file_rejects_oversized_file() {
+    // N-7: edit_file must not read unbounded files into memory.
+    let (mut exe, dir) = executor_in_tempdir();
+    exe.max_input_bytes = 1024;
+    std::fs::write(dir.path().join("big.txt"), vec![b'a'; 4096]).unwrap();
+
+    let err = exe
+        .execute(
+            "edit_file",
+            &json!({"path": "big.txt", "old_text": "a", "new_text": "b"}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("too large"),
+        "expected a size rejection, got: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_atomic_preserves_file_mode() {
+    // N-8: atomic rewrite must keep the file's existing permissions.
+    use std::os::unix::fs::PermissionsExt;
+    let (exe, dir) = executor_in_tempdir();
+    let target = dir.path().join("script.sh");
+    std::fs::write(&target, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    exe.execute(
+        "write_file",
+        &json!({"path": "script.sh", "content": "#!/bin/sh\nexit 0"}),
+    )
+    .await
+    .unwrap();
+
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(
+        mode & 0o777,
+        0o700,
+        "mode must be preserved, got {:o}",
+        mode & 0o777
+    );
+}
+
+#[tokio::test]
+async fn execute_exact_cap_output_is_not_marked_truncated() {
+    // L-3: output exactly equal to the cap is NOT truncated.
+    let (mut exe, _dir) = executor_in_tempdir();
+    exe.max_output_bytes = 50;
+
+    let out = exe
+        .execute(
+            "execute",
+            &json!({"command": "head -c 50 /dev/zero | tr '\\0' 'a'"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.len(), 50, "result: {out:?}");
+    assert!(
+        !out.contains("[output truncated"),
+        "exact-cap output must not carry the marker: {out:?}"
+    );
 }

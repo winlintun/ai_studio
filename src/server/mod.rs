@@ -169,9 +169,12 @@ async fn list_models(
 /// parts concatenated; any unsupported part type rejects the request
 /// (Round 3 audit A-1 — never silently emptied).
 fn content_to_string(m: &Value) -> Option<String> {
-    match m.get("content")? {
-        Value::String(s) => Some(s.clone()),
-        Value::Array(parts) => {
+    // N-1 (Round 4): OpenAI tool loops send `"content": null` (or omit it)
+    // on assistant tool-call legs — that is valid and maps to "".
+    match m.get("content") {
+        None | Some(Value::Null) => Some(String::new()),
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Array(parts)) => {
             let mut out = String::new();
             for p in parts {
                 match p.get("type").and_then(Value::as_str) {
@@ -183,7 +186,7 @@ fn content_to_string(m: &Value) -> Option<String> {
             }
             Some(out)
         }
-        _ => None, // null / numbers → malformed
+        _ => None, // numbers etc. → malformed
     }
 }
 
@@ -206,10 +209,12 @@ fn convert_request(body: &Value) -> Option<ChatRequest> {
         if let Some(tcs) = m.get("tool_calls").and_then(Value::as_array) {
             for tc in tcs.iter() {
                 let func = tc.get("function").cloned().unwrap_or(Value::Null);
+                // L-5 (Round 4): invalid `arguments` JSON is a 400, not a
+                // silent `{}` that produces confusing empty-argument errors.
                 let arguments = match func.get("arguments") {
-                    Some(Value::String(s)) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                    Some(Value::String(s)) => serde_json::from_str(s).ok()?,
+                    Some(Value::Null) | None => json!({}),
                     Some(other) => other.clone(),
-                    None => json!({}),
                 };
                 tool_calls.push(ToolCall {
                     // B-8: globally unique fallback ids.
@@ -342,11 +347,15 @@ async fn chat_completions(
         })
         .unwrap_or_else(|| "local".to_string());
     if !check_rate_limit(&st, &client_ip) {
-        return openai_error(
+        let mut resp = openai_error(
             axum::http::StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "rate limit exceeded — try again shortly",
         );
+        // D-2 (Round 4): include Retry-After header on 429.
+        resp.headers_mut()
+            .insert("retry-after", axum::http::HeaderValue::from_static("60"));
+        return resp;
     }
 
     // v0.4: explicitly reject unsupported OpenAI parameters with typed 400s.

@@ -22,7 +22,18 @@ fn xdg_dir(kind: &str) -> PathBuf {
 fn main() -> eframe::Result<()> {
     // --- Config -----------------------------------------------------------
     let cfg_path = AppConfig::file_path(xdg_dir("config"));
-    let cfg = AppConfig::load(&cfg_path).unwrap_or_default();
+    // L-4 (Round 4): surface malformed config errors instead of silently
+    // falling back to defaults (which could drop server_api_key).
+    let cfg = match AppConfig::load(&cfg_path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "[ai-studio-agent] warning: failed to load {}: {e} — using defaults",
+                cfg_path.display()
+            );
+            AppConfig::default()
+        }
+    };
     let history_path = xdg_dir("data")
         .join("ai-studio-agent")
         .join("history.jsonl");

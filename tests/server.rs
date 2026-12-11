@@ -689,3 +689,66 @@ async fn rate_limit_enforces_per_ip_quota_with_429() {
         assert_eq!(status, expected);
     }
 }
+
+// ---- Round 4 audit fixes (N-1, L-5) -----------------------------------------
+
+#[tokio::test]
+async fn null_content_with_tool_calls_is_accepted() {
+    // N-1: canonical OpenAI tool loop — assistant leg carries `content: null`.
+    let mock = ScriptedMock::new(vec![ChatResponse::text("ok")]);
+    let base = spawn_server(mock.clone(), ServerConfig::default()).await;
+
+    let resp: Value = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "list the files"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "a.txt\nb.txt"},
+            ],
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        resp["choices"][0]["message"]["content"], "ok",
+        "body: {resp}"
+    );
+    let calls = mock.calls.lock().unwrap();
+    let req = calls.last().unwrap();
+    assert_eq!(
+        req.messages[1].content, "",
+        "null content maps to empty string"
+    );
+    assert_eq!(req.messages[1].tool_calls.len(), 1);
+}
+
+#[tokio::test]
+async fn invalid_tool_arguments_json_is_rejected() {
+    // L-5: silently replacing bad `arguments` JSON with {} is confusing.
+    let mock = ScriptedMock::new(vec![]);
+    let base = spawn_server(mock, ServerConfig::default()).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "go"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read_file", "arguments": "not-json{"}}
+                ]},
+            ],
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+}

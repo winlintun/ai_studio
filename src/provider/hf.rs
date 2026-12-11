@@ -85,9 +85,10 @@ impl HfDownloader {
 
     /// Local target path, hf-hub style: `models--{repo with / -> --}/{file}`.
     pub fn target_path(&self, repo: &str, file: &str) -> PathBuf {
-        self.cache_dir
-            .join(format!("models--{}", repo.replace('/', "--")))
-            .join(file)
+        // S-11 (Round 4): percent-encode `/` and `%` in the repo id so `a/b`
+        // and `a--b` can never collide in the cache.
+        let encoded = repo.replace('%', "%25").replace('/', "%2F");
+        self.cache_dir.join(format!("models--{encoded}")).join(file)
     }
 
     /// Validate a repo or file name: no absolute paths, no `..`/`.`/empty
@@ -121,11 +122,14 @@ impl HfDownloader {
         let target = self.target_path(repo, file);
         if tokio::fs::try_exists(&target).await? {
             let size = tokio::fs::metadata(&target).await?.len();
-            let _ = progress.try_send(DownloadProgress {
-                downloaded: size,
-                total: Some(size),
-            });
-            return Ok(target);
+            // S-11 (Round 4): a 0-byte leftover is not a completed download.
+            if size > 0 {
+                let _ = progress.try_send(DownloadProgress {
+                    downloaded: size,
+                    total: Some(size),
+                });
+                return Ok(target);
+            }
         }
         let partial = self.partial_path(repo, file);
         if let Some(parent) = target.parent() {
@@ -214,11 +218,15 @@ impl HfDownloader {
         let target = self.target_path(repo, file);
         if tokio::fs::try_exists(&target).await? {
             let size = tokio::fs::metadata(&target).await?.len();
-            let _ = progress.try_send(DownloadProgress {
-                downloaded: size,
-                total: Some(size),
-            });
-            return Ok((target, true));
+            // S-11 (Round 4): a 0-byte leftover is NOT a completed download —
+            // fall through and re-download over it.
+            if size > 0 {
+                let _ = progress.try_send(DownloadProgress {
+                    downloaded: size,
+                    total: Some(size),
+                });
+                return Ok((target, true));
+            }
         }
         let path = self.download(repo, file, progress).await?;
         Ok((path, false))

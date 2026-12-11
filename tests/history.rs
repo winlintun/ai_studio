@@ -417,3 +417,67 @@ fn rotated_path_formats_daily_file_and_compact_preserves_source() {
     assert_eq!(compacted[0].run_id, 4);
     assert_eq!(compacted[1].run_id, 5);
 }
+
+// ---- Round 4 audit fixes (N-2, S-10) ----------------------------------------
+
+#[test]
+fn load_tail_survives_multibyte_at_window_boundary() {
+    // N-2: the 256 KiB seek offset can land inside a multi-byte UTF-8 char
+    // (very likely with Burmese/Chinese content). Must not fail the read.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("h.jsonl");
+
+    // Craft: byte 262144 (window start) is the SECOND byte of a multi-byte char.
+    let mut data = vec![b'x'; 262148];
+    let ch = "名".as_bytes(); // 3 bytes: E5 90 8D
+    data[262142] = ch[0];
+    data[262143] = ch[1];
+    data[262144] = ch[2];
+    let tail_line =
+        "\n{\"run_id\":7,\"role\":\"user\",\"content\":\"ok\",\"tool_name\":null,\"tool_call_id\":null}";
+    data.extend_from_slice(tail_line.as_bytes());
+    std::fs::write(&path, &data).unwrap();
+
+    let tail = ai_studio_agent::agent::history::load_tail(&path, 50)
+        .expect("mid-char window start must not be an error");
+    assert!(
+        tail.iter().any(|m| m.run_id == 7),
+        "valid tail line must load"
+    );
+}
+
+#[test]
+fn redact_covers_common_token_families() {
+    // S-10: extend coverage beyond env/Bearer/sk-.
+    let content = "auth Basic dXNlcjpwYXNz\nhf_abc123def456\ntoken ghp_111222333444\nkey AKIAIOSFODNN7EXAMPLE\nslack xoxb-123-456-abc\nurl http://x/?key=supersecret&token=tok123\nplain text stays";
+    let out = ai_studio_agent::agent::history::redact_secrets(content);
+    assert!(!out.contains("dXNlcjpwYXNz"), "Basic auth must be redacted");
+    assert!(
+        !out.contains("hf_abc123def456"),
+        "HF tokens must be redacted"
+    );
+    assert!(
+        !out.contains("ghp_111222333444"),
+        "GitHub tokens must be redacted"
+    );
+    assert!(
+        !out.contains("AKIAIOSFODNN7EXAMPLE"),
+        "AWS keys must be redacted"
+    );
+    assert!(
+        !out.contains("xoxb-123-456-abc"),
+        "Slack tokens must be redacted"
+    );
+    assert!(
+        !out.contains("key=supersecret"),
+        "URL query keys must be redacted"
+    );
+    assert!(
+        !out.contains("token=tok123"),
+        "URL query tokens must be redacted"
+    );
+    assert!(
+        out.contains("plain text stays"),
+        "ordinary text must survive"
+    );
+}

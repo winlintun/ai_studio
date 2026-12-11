@@ -304,46 +304,58 @@ fn value_to_tool_call(v: &serde_json::Value) -> Option<ToolCall> {
     })
 }
 
+fn message_tokens(m: &Message) -> usize {
+    let mut chars = m.content.len();
+    for tc in &m.tool_calls {
+        chars += tc.name.len() + tc.arguments.to_string().len();
+    }
+    chars.div_ceil(4) + 6
+}
+
 /// Approximate token count (~4 chars/token + per-message framing overhead)
 /// for local model context-window budgeting (v0.4 item 7).
 pub fn approximate_tokens(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .map(|m| {
-            let mut chars = m.content.len();
-            for tc in &m.tool_calls {
-                chars += tc.name.len() + tc.arguments.to_string().len();
-            }
-            chars.div_ceil(4) + 6
-        })
-        .sum()
+    messages.iter().map(message_tokens).sum()
 }
 
-/// Trim a transcript to fit within `max_tokens` (v0.4 item 7):
+/// Trim a transcript to fit within `max_tokens` in O(n) time (v0.4 item 7 / Round 4 P-8):
 /// 1. Preserves any leading `Role::System` message (stable prefix for KV cache).
 /// 2. First summarizes the oldest `Role::Tool` outputs.
 /// 3. If still over budget, drops the oldest non-system turns while keeping the
 ///    latest message intact.
 pub fn trim_to_budget(messages: &[Message], max_tokens: usize) -> Vec<Message> {
     use crate::provider::Role;
-    if max_tokens == 0 || approximate_tokens(messages) <= max_tokens {
+    if max_tokens == 0 {
+        return messages.to_vec();
+    }
+    let mut total: usize = messages.iter().map(message_tokens).sum();
+    if total <= max_tokens {
         return messages.to_vec();
     }
     let mut trimmed = messages.to_vec();
-    // Phase 1: summarize oldest tool outputs first.
-    for i in 0..trimmed.len() {
-        if approximate_tokens(&trimmed) <= max_tokens {
+    // Phase 1: summarize oldest tool outputs first (O(n) running total).
+    for msg in &mut trimmed {
+        if total <= max_tokens {
             return trimmed;
         }
-        if trimmed[i].role == Role::Tool && trimmed[i].content.len() > 80 {
-            trimmed[i].content = "[trimmed earlier tool output to fit context budget]".into();
+        if msg.role == Role::Tool && msg.content.len() > 80 {
+            let before = message_tokens(msg);
+            msg.content = "[trimmed earlier tool output to fit context budget]".into();
+            let after = message_tokens(msg);
+            total = total.saturating_sub(before).saturating_add(after);
         }
     }
     // Phase 2: drop oldest non-system messages (preserving index 0 if System
     // and always keeping the last message).
     let start_idx = usize::from(trimmed.first().is_some_and(|m| m.role == Role::System));
-    while approximate_tokens(&trimmed) > max_tokens && trimmed.len() > start_idx + 1 {
-        trimmed.remove(start_idx);
+    let mut drop_count = 0usize;
+    let max_droppable = trimmed.len().saturating_sub(start_idx + 1);
+    while total > max_tokens && drop_count < max_droppable {
+        total = total.saturating_sub(message_tokens(&trimmed[start_idx + drop_count]));
+        drop_count += 1;
+    }
+    if drop_count > 0 {
+        trimmed.drain(start_idx..start_idx + drop_count);
     }
     trimmed
 }

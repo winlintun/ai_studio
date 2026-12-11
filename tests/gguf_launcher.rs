@@ -109,3 +109,24 @@ fn detect_binary_prefers_explicit_then_lu_llama_server_then_llama_server() {
         Some(lu_llama.to_string_lossy().into_owned())
     );
 }
+
+// ---- Round 4 audit fix (N-6) --------------------------------------------------
+
+#[tokio::test]
+async fn wait_until_ready_fails_when_child_exits() {
+    // N-6: a GGUF server process that dies immediately must not be reported
+    // "ready" just because something else answers /health (or nothing does).
+    let mut launcher = GgufLauncher::new("sh", "fake.gguf", 0);
+    launcher.extra_args.push("-c".into());
+    launcher.extra_args.push("exit 0".into());
+    launcher.start().await.expect("stub spawns");
+
+    let err = launcher
+        .wait_until_ready(std::time::Duration::from_secs(2))
+        .await
+        .expect_err("child exited — must not be ready");
+    assert!(
+        err.to_string().to_lowercase().contains("exited"),
+        "expected a child-exited error, got: {err}"
+    );
+}

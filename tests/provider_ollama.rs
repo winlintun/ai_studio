@@ -141,13 +141,18 @@ async fn ollama_forwards_sampling_params_when_set() {
 
     let bodies = cap.lock().unwrap();
     let body = bodies.last().unwrap();
-    assert_eq!(body["temperature"], 0.5);
-    assert_eq!(body["top_p"], 0.9);
+    // N-3 (Round 4): Ollama reads sampling params from `options`, not the root.
+    assert_eq!(body["options"]["temperature"], 0.5, "body: {body}");
+    assert_eq!(body["options"]["top_p"], 0.9);
     assert_eq!(
-        body["num_predict"], 64,
-        "ollama maps max_tokens to num_predict"
+        body["options"]["num_predict"], 64,
+        "ollama maps max_tokens to options.num_predict"
     );
-    assert_eq!(body["stop"], json!(["END"]));
+    assert_eq!(body["options"]["stop"], json!(["END"]));
+    assert!(
+        body["temperature"].is_null(),
+        "root-level params are ignored by Ollama"
+    );
 }
 
 #[tokio::test]

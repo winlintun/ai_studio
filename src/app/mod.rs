@@ -590,7 +590,17 @@ impl AgentApp {
                     self.models_loading = false;
                     models_done = true;
                 }
-                Ok(Err(_)) | Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                Ok(Err(e)) => {
+                    // P-9 (Round 4): surface model-list failures once instead of
+                    // silently looking identical to "no models".
+                    self.available_models.clear();
+                    self.models_loading = false;
+                    self.chat.push(ChatLine::Status(format!(
+                        "ℹ could not fetch model list (using free-text): {e}"
+                    )));
+                    models_done = true;
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     self.available_models.clear();
                     self.models_loading = false;
                     models_done = true;
@@ -628,11 +638,21 @@ impl AgentApp {
     }
 
     fn stop_gguf_sync(&self) {
+        // N-5 (Round 4): never block window-close on a 30s readiness wait —
+        // bounded lock, and the start task no longer holds the mutex while
+        // polling (see start_gguf_launcher).
         let launcher = self.gguf_launcher.clone();
-        self.rt.block_on(async move {
-            let mut guard = launcher.lock().await;
-            if let Some(mut l) = guard.take() {
-                l.stop().await;
+        self.rt.block_on(async {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), launcher.lock()).await {
+                Ok(mut guard) => {
+                    if let Some(mut l) = guard.take() {
+                        l.stop().await;
+                    }
+                }
+                Err(_) => {
+                    // Startup task still owns the slot; the child process has
+                    // kill_on_drop(true), so exit cannot leak it.
+                }
             }
         });
     }
@@ -652,9 +672,13 @@ impl AgentApp {
             "▶ launching {binary} on http://127.0.0.1:{port} …"
         )));
         self.rt.spawn(async move {
-            let mut guard = launcher_slot.lock().await;
-            if let Some(mut old) = guard.take() {
-                old.stop().await;
+            // Short lock: replace any old launcher, then RELEASE before the
+            // long readiness poll (N-5 — a 30s poll must never block exit).
+            {
+                let mut guard = launcher_slot.lock().await;
+                if let Some(mut old) = guard.take() {
+                    old.stop().await;
+                }
             }
             let mut launcher = GgufLauncher::new(binary, model_path, port);
             launcher.extra_args = extra_args;
@@ -663,9 +687,17 @@ impl AgentApp {
                 let _ = tx.send(GgufUiEvent::Failed(e.to_string())).await;
                 return;
             }
-            match gguf::wait_ready(&base_url, std::time::Duration::from_secs(30)).await {
+            // N-6 (Round 4): child-aware readiness — a dead child or a
+            // foreign service on the port is never reported "ready".
+            match launcher
+                .wait_until_ready(std::time::Duration::from_secs(30))
+                .await
+            {
                 Ok(()) => {
-                    *guard = Some(launcher);
+                    {
+                        let mut guard = launcher_slot.lock().await;
+                        *guard = Some(launcher);
+                    }
                     let _ = tx.send(GgufUiEvent::Started { base_url }).await;
                 }
                 Err(e) => {
@@ -737,14 +769,6 @@ impl AgentApp {
                 return;
             }
         }
-
-        // S-8: remember the running server settings to warn on change.
-        let server_changed = self.running_server
-            != (
-                self.cfg.server_enabled,
-                self.cfg.server_bind.clone(),
-                self.cfg.server_api_key.clone(),
-            );
 
         self.cfg.model = self.edit_model.trim().to_string();
         self.cfg.command_allowlist = self
@@ -827,6 +851,15 @@ impl AgentApp {
         // (error.md 2.3).
         let server_key = self.edit_server_api_key.trim();
         self.cfg.server_api_key = (!server_key.is_empty()).then(|| server_key.to_string());
+
+        // S-8 / P-10 (Round 4): compute AFTER applying edited server key so
+        // key-only changes also surface the "restart required" notice.
+        let server_changed = self.running_server
+            != (
+                self.cfg.server_enabled,
+                self.cfg.server_bind.clone(),
+                self.cfg.server_api_key.clone(),
+            );
 
         self.provider = build_provider(&self.cfg);
         if let Some((bin, model_path, port, extra_args)) = gguf_launch_spec {

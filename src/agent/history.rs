@@ -79,16 +79,19 @@ pub fn load_tail(
     let cap = 256 * 1024u64;
     let start = size.saturating_sub(cap);
     file.seek(SeekFrom::Start(start))?;
-    let mut raw = String::new();
-    file.take(cap).read_to_string(&mut raw)?;
-    // The first line may be cut mid-line (we jumped into the middle).
+    // N-2 (Round 4): read RAW BYTES — the seek offset can land inside a
+    // multi-byte UTF-8 char (likely with Burmese/Chinese content), and
+    // `read_to_string` would fail on it. Skip to the first newline and
+    // decode lossily instead.
+    let mut raw: Vec<u8> = Vec::new();
+    file.take(cap).read_to_end(&mut raw)?;
     let text = if start > 0 {
-        match raw.find('\n') {
-            Some(nl) => raw[nl + 1..].to_string(),
+        match raw.iter().position(|&b| b == b'\n') {
+            Some(nl) => String::from_utf8_lossy(&raw[nl + 1..]).into_owned(),
             None => String::new(),
         }
     } else {
-        raw
+        String::from_utf8_lossy(&raw).into_owned()
     };
     Ok(parse_lines_lenient(&text, max_lines))
 }
@@ -320,12 +323,14 @@ fn redact_line(line: &str) -> String {
             }
         }
     }
-    // 2) Bearer tokens.
-    if let Some(b) = result.find("Bearer ") {
-        let rest = &result[b + 7..];
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        if end >= 6 {
-            result = format!("{}Bearer [REDACTED]", &result[..b]);
+    // 2) Bearer / Basic tokens (S-10 adds Basic).
+    for scheme in ["Bearer ", "Basic "] {
+        if let Some(b) = result.find(scheme) {
+            let rest = &result[b + scheme.len()..];
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if end >= 6 {
+                result = format!("{}{}[REDACTED]", &result[..b], scheme);
+            }
         }
     }
     // 3) OpenAI-style sk- keys.
@@ -338,5 +343,43 @@ fn redact_line(line: &str) -> String {
             result = format!("{}[REDACTED API KEY]", &result[..s]);
         }
     }
+    // 4) well-known token families (S-10): HuggingFace, GitHub, Slack, AWS.
+    result = redact_token_families(result);
     result
+}
+
+/// Redact well-known token prefixes anywhere in a line (S-10).
+fn redact_token_families(line: String) -> String {
+    // (prefix, minimum body length, redaction label)
+    const FAMILY: &[(&str, usize, &str)] = &[
+        ("hf_", 8, "[REDACTED HF TOKEN]"),
+        ("ghp_", 10, "[REDACTED GITHUB TOKEN]"),
+        ("gho_", 10, "[REDACTED GITHUB TOKEN]"),
+        ("ghs_", 10, "[REDACTED GITHUB TOKEN]"),
+        ("github_pat_", 20, "[REDACTED GITHUB TOKEN]"),
+        ("xoxb-", 6, "[REDACTED SLACK TOKEN]"),
+        ("xoxp-", 6, "[REDACTED SLACK TOKEN]"),
+        ("xoxa-", 6, "[REDACTED SLACK TOKEN]"),
+        ("AKIA", 16, "[REDACTED AWS KEY]"),
+    ];
+    let mut best: Option<(usize, usize, &'static str)> = None;
+    for (prefix, min_len, label) in FAMILY {
+        if let Some(pos) = line.find(prefix) {
+            let body = &line[pos + prefix.len()..];
+            let end = body
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_' && c != '.')
+                .unwrap_or(body.len());
+            if end >= *min_len {
+                // earliest match wins; keep scanning for a smaller pos otherwise
+                if best.map(|(p, _, _)| pos < p).unwrap_or(true) {
+                    let label: &'static str = label;
+                    best = Some((pos, prefix.len() + end, label));
+                }
+            }
+        }
+    }
+    match best {
+        Some((pos, len, label)) => format!("{}{}{}", &line[..pos], label, &line[pos + len..]),
+        None => line,
+    }
 }

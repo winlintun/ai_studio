@@ -73,7 +73,7 @@ capped at 64 KiB (in-code constant) with a `[truncated]` notice.
 ## Development
 
 ```bash
-cargo test        # 108 tests — provider clients, streaming, sandbox, safety, agent loop, server, downloader, launcher, config, history
+cargo test        # 119 tests — provider clients, streaming, sandbox, safety, agent loop, server, downloader, launcher, config, history
 cargo clippy      # clean
 cargo fmt         # rustfmt
 ```

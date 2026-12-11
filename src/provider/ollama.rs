@@ -99,18 +99,23 @@ fn build_body(req: &ChatRequest, stream: bool) -> Value {
         "messages": encode_messages(&req.messages),
         "stream": stream,
     });
-    // A-4: forward sampling parameters when set.
+    // A-4: forward sampling parameters when set — Ollama reads them from the
+    // `options` object, NOT the request root (N-3, Round 4).
+    let mut options = json!({});
     if let Some(t) = req.temperature {
-        body["temperature"] = json!(t);
+        options["temperature"] = json!(t);
     }
     if let Some(t) = req.top_p {
-        body["top_p"] = json!(t);
+        options["top_p"] = json!(t);
     }
     if let Some(m) = req.max_tokens {
-        body["num_predict"] = json!(m);
+        options["num_predict"] = json!(m);
     }
     if !req.stop.is_empty() {
-        body["stop"] = json!(req.stop);
+        options["stop"] = json!(req.stop);
+    }
+    if options.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
+        body["options"] = options;
     }
     if let Some(tools) = encode_tools(req) {
         body["tools"] = Value::Array(tools);

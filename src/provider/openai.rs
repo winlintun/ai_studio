@@ -227,8 +227,14 @@ impl LlmProvider for OpenAiCompatClient {
                     }
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    for (pos, tc) in tcs.iter().enumerate() {
+                        // L-6 (Round 4): fall back to array position instead of
+                        // hardcoding 0 when the backend omits `index`.
+                        let idx = tc
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|i| i as usize)
+                            .unwrap_or(pos);
                         if pending_tools.len() <= idx {
                             pending_tools.resize_with(idx + 1, PendingToolCall::default);
                         }
