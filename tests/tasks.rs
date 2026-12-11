@@ -34,3 +34,35 @@ fn task_store_creates_switches_renames_and_persists() {
     assert_eq!(reloaded.tasks[0].title, "Fix parser edge case");
     assert_eq!(reloaded.tasks[1].mode, AgentMode::Plan);
 }
+
+#[test]
+fn task_store_tracks_kanban_status_transitions_and_counts() {
+    use ai_studio_agent::agent::tasks::TaskStatus;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("tasks.json");
+
+    let mut store = TaskStore::default();
+    let t1 = store.create_task("Implement MCP", AgentMode::Goal);
+    let t2 = store.create_task("Review PR", AgentMode::Plan);
+    let t3 = store.create_task("Fix lint", AgentMode::Agent);
+
+    assert_eq!(t1.status, TaskStatus::Todo);
+    assert!(store.set_status(&t1.id, TaskStatus::Running));
+    assert!(store.set_status(&t2.id, TaskStatus::WaitingApproval));
+    assert!(store.set_status(&t3.id, TaskStatus::Done));
+    assert!(!store.set_status("missing-id", TaskStatus::Failed));
+
+    let counts = store.kanban_counts();
+    assert_eq!(counts.todo, 0);
+    assert_eq!(counts.running, 1);
+    assert_eq!(counts.waiting_approval, 1);
+    assert_eq!(counts.done, 1);
+    assert_eq!(counts.failed, 0);
+
+    store.save(&store_path).unwrap();
+    let reloaded = TaskStore::load(&store_path).unwrap();
+    assert_eq!(reloaded.tasks[0].status, TaskStatus::Running);
+    assert_eq!(reloaded.tasks[1].status, TaskStatus::WaitingApproval);
+    assert_eq!(reloaded.tasks[2].status, TaskStatus::Done);
+}

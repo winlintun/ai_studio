@@ -190,10 +190,73 @@ pub fn generate_repo_wiki(root: &Path) -> std::io::Result<String> {
     Ok(out)
 }
 
-/// Generate and save `<workspace>/.ai-studio/repo-wiki.md`.
+/// Generate a diff-aware Markdown Repo Wiki (v1.2): highlights git-modified /
+/// untracked workspace files at the top so small local models focus their context
+/// budget on active modules first, followed by the full module index.
+pub fn generate_diff_aware_repo_wiki(root: &Path) -> std::io::Result<String> {
+    let base_wiki = generate_repo_wiki(root)?;
+    let changed = list_git_changed_files(root);
+    if changed.is_empty() {
+        return Ok(base_wiki);
+    }
+    let mut section = String::from("## Recently Modified (Git Diff Focus)\n\n");
+    for rel in changed.iter().take(40) {
+        if let Some(doc) = first_doc_line(&root.join(rel)) {
+            section.push_str(&format!("- `{rel}` — {doc}\n"));
+        } else {
+            section.push_str(&format!("- `{rel}`\n"));
+        }
+    }
+    section.push('\n');
+    if let Some(pos) = base_wiki.find("\n## ") {
+        let mut combined = String::with_capacity(base_wiki.len() + section.len() + 2);
+        combined.push_str(&base_wiki[..pos + 1]);
+        combined.push_str(&section);
+        combined.push_str(&base_wiki[pos + 1..]);
+        Ok(combined)
+    } else {
+        Ok(format!("{base_wiki}\n{section}"))
+    }
+}
+
+fn list_git_changed_files(root: &Path) -> Vec<String> {
+    let Ok(out) = std::process::Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-C")
+        .arg(root)
+        .args(["status", "--porcelain", "-uall"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let raw = String::from_utf8_lossy(&out.stdout);
+    let mut files = Vec::new();
+    for line in raw.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let path_part = line[3..].trim();
+        let rel = path_part
+            .rsplit_once(" -> ")
+            .map(|(_, dst)| dst.trim())
+            .unwrap_or(path_part)
+            .trim_matches('"');
+        if !rel.is_empty() && !rel.starts_with(STUDIO_DIR) {
+            files.push(rel.to_string());
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+/// Generate and save `<workspace>/.ai-studio/repo-wiki.md` (diff-aware).
 pub fn save_repo_wiki(root: &Path) -> std::io::Result<(PathBuf, String)> {
     use std::io::Write;
-    let wiki = generate_repo_wiki(root)?;
+    let wiki = generate_diff_aware_repo_wiki(root)?;
     let dir = ensure_studio_dir(root, &[])?;
     let path = dir.join(WIKI_FILE);
     let mut f = open_studio_write(&path, false)?;
@@ -387,6 +450,67 @@ pub fn load_project_memory(root: &Path) -> String {
         return String::new();
     };
     let Ok(f) = open_studio_read(&path) else {
+        return String::new();
+    };
+    let mut raw = String::new();
+    if f.take(16 * 1024).read_to_string(&mut raw).is_err() {
+        return String::new();
+    }
+    let redacted = redact_secrets(&raw);
+    redacted.chars().take(4096).collect()
+}
+
+/// Default path for user-wide cross-project Global Memory (`<config_dir>/ai-studio-agent/global-memory.md`, v1.2).
+pub fn global_memory_path(config_dir: &Path) -> PathBuf {
+    config_dir.join("ai-studio-agent").join("global-memory.md")
+}
+
+/// Append a secret-redacted note to Global Memory (`0600` perms, symlink-safe, zero-overwrite, v1.2).
+pub fn append_global_memory(path: &Path, note: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let trimmed = note.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to write through symlink at global memory {}",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let safe = redact_secrets(trimmed);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut f = opts.open(path)?;
+    writeln!(f, "- {safe}")?;
+    Ok(())
+}
+
+/// Load Global Memory (symlink-safe, secret-redacted on read, bounded to 4 KiB, v1.2).
+pub fn load_global_memory(path: &Path) -> String {
+    use std::io::Read;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return String::new();
+    };
+    if meta.file_type().is_symlink() {
+        return String::new();
+    }
+    let Ok(f) = open_studio_read(path) else {
         return String::new();
     };
     let mut raw = String::new();

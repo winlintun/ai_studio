@@ -513,16 +513,36 @@ impl AgentApp {
         let run_id = self.run_counter;
         let history_path = self.history_path.clone();
         let workspace_root_for_mem = self.cfg.workspace_root.clone();
+        let global_mem_path = self.cfg_path.parent().map(|d| d.join("global-memory.md"));
+        if let Some(tid) = self.active_task_id.clone() {
+            if self
+                .task_store
+                .set_status(&tid, crate::agent::tasks::TaskStatus::Running)
+            {
+                let _ = self.task_store.save(&self.tasks_path);
+            }
+        }
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
             let expanded_user = expand_file_mentions(&text, &executor).await;
-            let mem = tokio::task::spawn_blocking(move || {
-                knowledge::load_project_memory(&workspace_root_for_mem)
+            let (global_mem, mem) = tokio::task::spawn_blocking(move || {
+                let g = global_mem_path
+                    .as_deref()
+                    .map(knowledge::load_global_memory)
+                    .unwrap_or_default();
+                let p = knowledge::load_project_memory(&workspace_root_for_mem);
+                (g, p)
             })
             .await
             .unwrap_or_default();
             let mut messages = prior_messages;
+            if !global_mem.trim().is_empty() {
+                if let Some(sys) = messages.first_mut() {
+                    sys.content.push_str("\n\nGlobal Memory:\n");
+                    sys.content.push_str(global_mem.trim());
+                }
+            }
             if !mem.trim().is_empty() {
                 if let Some(sys) = messages.first_mut() {
                     sys.content.push_str("\n\nProject Memory:\n");
@@ -757,6 +777,14 @@ impl AgentApp {
                         }
                         self.abort_handle = None;
                         self.busy = false;
+                        if let Some(tid) = self.active_task_id.clone() {
+                            if self
+                                .task_store
+                                .set_status(&tid, crate::agent::tasks::TaskStatus::Done)
+                            {
+                                let _ = self.task_store.save(&self.tasks_path);
+                            }
+                        }
                     }
                     Ok(AgentEvent::Notice(text)) => {
                         self.chat.push(ChatLine::Status(text));
@@ -771,6 +799,14 @@ impl AgentApp {
                         self.abort_handle = None;
                         self.chat.push(ChatLine::Status(format!("✖ {error}")));
                         self.busy = false;
+                        if let Some(tid) = self.active_task_id.clone() {
+                            if self
+                                .task_store
+                                .set_status(&tid, crate::agent::tasks::TaskStatus::Failed)
+                            {
+                                let _ = self.task_store.save(&self.tasks_path);
+                            }
+                        }
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
@@ -1697,11 +1733,38 @@ impl AgentApp {
                                                 .size(12.5)
                                                 .color(theme::TEXT_PRIMARY),
                                         );
-                                        ui.label(
-                                            egui::RichText::new(task.mode.label())
-                                                .size(11.0)
-                                                .color(theme::TEXT_MUTED),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(task.mode.label())
+                                                    .size(11.0)
+                                                    .color(theme::TEXT_MUTED),
+                                            );
+                                            let badge_color = match task.status {
+                                                crate::agent::tasks::TaskStatus::Running => {
+                                                    theme::ACCENT
+                                                }
+                                                crate::agent::tasks::TaskStatus::Done => {
+                                                    theme::SUCCESS
+                                                }
+                                                crate::agent::tasks::TaskStatus::Failed => {
+                                                    theme::DANGER
+                                                }
+                                                crate::agent::tasks::TaskStatus::WaitingApproval => {
+                                                    theme::WARNING
+                                                }
+                                                crate::agent::tasks::TaskStatus::Todo => {
+                                                    theme::TEXT_MUTED
+                                                }
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "[{}]",
+                                                    task.status.label()
+                                                ))
+                                                .size(10.5)
+                                                .color(badge_color),
+                                            );
+                                        });
                                     })
                                     .response
                                     .interact(egui::Sense::click());

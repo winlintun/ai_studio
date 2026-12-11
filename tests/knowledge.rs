@@ -144,3 +144,62 @@ fn studio_writes_refuse_symlinked_studio_dir() {
         "nothing may be written outside workspace via symlinked .ai-studio"
     );
 }
+
+#[test]
+fn global_memory_appends_redacts_and_refuses_symlink() {
+    use ai_studio_agent::agent::knowledge::{append_global_memory, load_global_memory};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mem_path = dir.path().join("global-memory.md");
+    append_global_memory(&mem_path, "Prefer small TDD patches.").unwrap();
+    append_global_memory(&mem_path, "Token: ghp_1234567890abcdef123456").unwrap();
+
+    let loaded = load_global_memory(&mem_path);
+    assert!(loaded.contains("Prefer small TDD patches."));
+    assert!(!loaded.contains("ghp_1234567890abcdef123456"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let mode = std::fs::metadata(&mem_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, "SECRET_GLOBAL").unwrap();
+        let sym = dir.path().join("sym-memory.md");
+        symlink(&outside, &sym).unwrap();
+        assert!(load_global_memory(&sym).is_empty());
+        assert!(append_global_memory(&sym, "nope").is_err());
+    }
+}
+
+#[test]
+fn diff_aware_repo_wiki_highlights_recently_modified_files() {
+    use ai_studio_agent::agent::knowledge::generate_diff_aware_repo_wiki;
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    run(&["init"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/a.rs"), "//! Stable module A.\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-m", "init"]);
+
+    // Modify / add src/b.rs after commit
+    std::fs::write(dir.path().join("src/b.rs"), "//! Active module B.\n").unwrap();
+
+    let wiki = generate_diff_aware_repo_wiki(dir.path()).expect("diff-aware wiki ok");
+    assert!(wiki.contains("## Recently Modified"), "wiki:\n{wiki}");
+    assert!(wiki.contains("src/b.rs"), "wiki:\n{wiki}");
+    assert!(wiki.contains("src/a.rs"), "wiki:\n{wiki}");
+}

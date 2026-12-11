@@ -10,6 +10,40 @@ use serde::{Deserialize, Serialize};
 
 use super::runner::AgentMode;
 
+/// Quest Kanban workflow status for a task (v1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    #[default]
+    Todo,
+    Running,
+    WaitingApproval,
+    Done,
+    Failed,
+}
+
+impl TaskStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskStatus::Todo => "TODO",
+            TaskStatus::Running => "RUN",
+            TaskStatus::WaitingApproval => "WAIT",
+            TaskStatus::Done => "DONE",
+            TaskStatus::Failed => "ERR",
+        }
+    }
+}
+
+/// Summary counts across Quest Kanban columns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KanbanCounts {
+    pub todo: usize,
+    pub running: usize,
+    pub waiting_approval: usize,
+    pub done: usize,
+    pub failed: usize,
+}
+
 /// One task entry shown in the left task sidebar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskEntry {
@@ -17,6 +51,8 @@ pub struct TaskEntry {
     pub title: String,
     #[serde(default)]
     pub mode: AgentMode,
+    #[serde(default)]
+    pub status: TaskStatus,
     pub created_unix: u64,
 }
 
@@ -82,6 +118,7 @@ impl TaskStore {
             id,
             title: clean_title,
             mode,
+            status: TaskStatus::Todo,
             created_unix: now.as_secs(),
         };
         self.tasks.push(entry.clone());
@@ -99,6 +136,30 @@ impl TaskStore {
             return true;
         }
         false
+    }
+
+    /// Update a task's Quest Kanban status; returns `true` if found (v1.3).
+    pub fn set_status(&mut self, id: &str, status: TaskStatus) -> bool {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.status = status;
+            return true;
+        }
+        false
+    }
+
+    /// Aggregate task counts across Kanban columns (v1.3).
+    pub fn kanban_counts(&self) -> KanbanCounts {
+        let mut counts = KanbanCounts::default();
+        for t in &self.tasks {
+            match t.status {
+                TaskStatus::Todo => counts.todo += 1,
+                TaskStatus::Running => counts.running += 1,
+                TaskStatus::WaitingApproval => counts.waiting_approval += 1,
+                TaskStatus::Done => counts.done += 1,
+                TaskStatus::Failed => counts.failed += 1,
+            }
+        }
+        counts
     }
 
     /// Isolated append-only history path for a given task id.

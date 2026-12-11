@@ -4,10 +4,12 @@
 //! [`EventBus`], [`ToolRegistry`] catalog, and middleware [`ToolPipeline`].
 
 pub mod kernel;
+pub mod mcp;
 pub mod pipeline;
 pub mod seam;
 
 pub use kernel::{EventBus, Fiber, HarnessKernel, HarnessSnapshot, ServiceRegistry, ToolRegistry};
+pub use mcp::{McpClient, McpError, McpServerConfig, McpToolInfo};
 pub use pipeline::{
     OutputCapMiddleware, PolicyMiddleware, SecretRedactionMiddleware, ToolCallContext,
     ToolMiddleware, ToolPipeline,
