@@ -251,6 +251,38 @@ pub fn append_batch(path: impl AsRef<Path>, msgs: &[StoredMessage]) -> Result<()
     Ok(())
 }
 
+/// List `(run_id, user_prompt_preview)` checkpoints from an event-sourced JSONL
+/// history file so the user can branch/replay from any earlier turn (v1.0).
+pub fn list_checkpoints(path: &Path) -> Result<Vec<(u64, String)>, HistoryError> {
+    let all = load_all(path)?;
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for msg in all {
+        if msg.role == "user" && seen.insert(msg.run_id) {
+            let preview: String = msg.content.chars().take(80).collect();
+            out.push((msg.run_id, preview));
+        }
+    }
+    Ok(out)
+}
+
+/// Zero-overwrite session branching: copy all history records with
+/// `run_id <= up_to_run_id` into a new JSONL file `dst_path`, leaving `src_path`
+/// completely untouched (v1.0 Event-Sourced Replay/Branch).
+pub fn branch_history_until(
+    src_path: &Path,
+    dst_path: &Path,
+    up_to_run_id: u64,
+) -> Result<usize, HistoryError> {
+    let filtered: Vec<StoredMessage> = load_all(src_path)?
+        .into_iter()
+        .filter(|m| m.run_id <= up_to_run_id)
+        .collect();
+    let count = filtered.len();
+    append_batch(dst_path, &filtered)?;
+    Ok(count)
+}
+
 /// Convert an agent transcript message into storable line(s).
 /// An assistant message with tool calls expands to one line per tool call
 /// (role `assistant-tool-call`) so tools remain visible in history.

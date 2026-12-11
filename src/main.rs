@@ -25,7 +25,10 @@ fn main() -> eframe::Result<()> {
     // L-4 (Round 4): surface malformed config errors instead of silently
     // falling back to defaults (which could drop server_api_key).
     let cfg = match AppConfig::load(&cfg_path) {
-        Ok(c) => c,
+        Ok(c) => {
+            let ws = c.workspace_root.clone();
+            AppConfig::load_with_workspace_profile(&cfg_path, &ws).unwrap_or(c)
+        }
         Err(e) => {
             eprintln!(
                 "[ai-studio-agent] warning: failed to load {}: {e} — using defaults",

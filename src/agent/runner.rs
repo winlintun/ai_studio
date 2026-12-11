@@ -1,8 +1,11 @@
 //! Agent loop (代理迴圈) — model → tool calls → execute → results → model,
 //! until a final answer or the step limit.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
+use crate::harness::{ToolCallContext, ToolPipeline};
 use crate::provider::{
     next_call_id, ChatRequest, LlmProvider, Message, ProviderError, StreamEvent, ToolCall,
 };
@@ -122,6 +125,8 @@ pub struct Agent<P: LlmProvider> {
     pub max_context_tokens: usize,
     /// Execution mode controlling read-only vs full tool access (v0.5).
     pub mode: AgentMode,
+    /// Optional unified middleware tool pipeline (v1.0 — policy, redaction, cap, events).
+    pub pipeline: Option<Arc<ToolPipeline>>,
 }
 
 impl<P: LlmProvider> Agent<P> {
@@ -133,7 +138,15 @@ impl<P: LlmProvider> Agent<P> {
             json_tool_fallback: true,
             max_context_tokens: 0,
             mode: AgentMode::Agent,
+            pipeline: None,
         }
+    }
+
+    /// Attach a live [`ToolPipeline`] so every tool call runs through the
+    /// middleware chain (Policy → Dispatch → Secret Redaction → Cap → Events).
+    pub fn with_pipeline(mut self, pipeline: Arc<ToolPipeline>) -> Self {
+        self.pipeline = Some(pipeline);
+        self
     }
 
     /// Run the loop until a final answer (no tool calls) or [`AgentError::MaxStepsExceeded`].
@@ -274,6 +287,25 @@ impl<P: LlmProvider> Agent<P> {
                         tc.name,
                         self.mode.label()
                     )
+                } else if let Some(pipeline) = &self.pipeline {
+                    let mut call_ctx = ToolCallContext::new(tc.name.clone(), tc.arguments.clone());
+                    let executor = &self.executor;
+                    match pipeline
+                        .execute(&mut call_ctx, |c| {
+                            let name = c.tool_name.clone();
+                            let args = c.arguments.clone();
+                            async move {
+                                executor.execute(&name, &args).await.map_err(|e| match e {
+                                    ToolError::UnknownTool(t) => format!("unknown tool: {t}"),
+                                    other => other.to_string(),
+                                })
+                            }
+                        })
+                        .await
+                    {
+                        Ok(out) => out,
+                        Err(e) => format!("[tool error] {e}"),
+                    }
                 } else {
                     match self.executor.execute(&tc.name, &tc.arguments).await {
                         Ok(out) => out,

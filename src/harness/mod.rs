@@ -5,9 +5,11 @@
 
 pub mod kernel;
 pub mod pipeline;
+pub mod seam;
 
 pub use kernel::{EventBus, Fiber, HarnessKernel, HarnessSnapshot, ServiceRegistry, ToolRegistry};
 pub use pipeline::{
     OutputCapMiddleware, PolicyMiddleware, SecretRedactionMiddleware, ToolCallContext,
     ToolMiddleware, ToolPipeline,
 };
+pub use seam::{BackendDescriptor, ModelBackendSeam};

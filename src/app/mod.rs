@@ -19,7 +19,10 @@ use crate::agent::tasks::TaskStore;
 use crate::agent::tools::ToolExecutor;
 use crate::agent::workspace::{self, GitReview};
 use crate::config::{AppConfig, Backend};
-use crate::harness::{Fiber, HarnessKernel};
+use crate::harness::{
+    Fiber, HarnessKernel, ModelBackendSeam, OutputCapMiddleware, PolicyMiddleware,
+    SecretRedactionMiddleware, ToolPipeline,
+};
 use crate::provider::gguf::{self, GgufLauncher};
 use crate::provider::hf::{
     detect_safetensors_runner, DownloadProgress, HfDownloader, SafetensorsRepoResult,
@@ -235,8 +238,9 @@ pub struct AgentApp {
     web_snapshot: Option<WebPageSnapshot>,
     desktop_caps: LinuxDesktopCapabilities,
 
-    // v1.0 Cordis-inspired Harness Kernel (fibers, tool catalog, event bus).
+    // v1.0 Cordis-inspired Harness Kernel (fibers, tool catalog, event bus, backend seam).
     harness: HarnessKernel,
+    backend_seam: ModelBackendSeam,
     _core_fibers: Vec<Fiber>,
 }
 
@@ -286,17 +290,25 @@ impl AgentApp {
         let available_envs = detect_available_envs();
         let desktop_caps = LinuxDesktopCapabilities::detect();
         let harness = HarnessKernel::new();
+        let backend_seam = ModelBackendSeam::from_config(&cfg);
         let mut core_tools_fiber = harness.mount_fiber("core.tools");
         for spec in ToolExecutor::specs() {
             core_tools_fiber.register_tool(spec);
         }
+        let mut core_backend_fiber = harness.mount_fiber("core.backend");
+        core_backend_fiber.register_service(backend_seam.clone());
         let core_policy_fiber = harness.mount_fiber("core.policy");
         let core_persistence_fiber = harness.mount_fiber("core.persistence");
         harness.emit(
             "lifecycle.ready",
             serde_json::json!({"model": cfg.model, "env": cfg.execution_env.label()}),
         );
-        let core_fibers = vec![core_tools_fiber, core_policy_fiber, core_persistence_fiber];
+        let core_fibers = vec![
+            core_tools_fiber,
+            core_backend_fiber,
+            core_policy_fiber,
+            core_persistence_fiber,
+        ];
 
         // Restore history (Round 1 2.2 + Round 2 2.4/3.3 + Round 3 B-10/P-4):
         // tail read (no full-file parse), whole-run boundary, transcript
@@ -394,6 +406,7 @@ impl AgentApp {
             web_snapshot: None,
             desktop_caps,
             harness,
+            backend_seam,
             _core_fibers: core_fibers,
             cfg,
             cfg_path,
@@ -508,6 +521,15 @@ impl AgentApp {
         let run_id = self.run_counter;
         let history_path = self.history_path.clone();
         let workspace_root_for_mem = self.cfg.workspace_root.clone();
+        let mut live_pipeline = ToolPipeline::new(self.harness.events());
+        live_pipeline.add_middleware(Arc::new(PolicyMiddleware::new(
+            self.cfg.tool_policy.clone(),
+        )));
+        live_pipeline.add_middleware(Arc::new(SecretRedactionMiddleware));
+        live_pipeline.add_middleware(Arc::new(OutputCapMiddleware::new(
+            self.cfg.max_output_bytes.max(1024),
+        )));
+        let live_pipeline = Arc::new(live_pipeline);
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
@@ -525,7 +547,7 @@ impl AgentApp {
                 }
             }
             messages.push(Message::user(expanded_user));
-            let mut agent = Agent::new(provider, executor);
+            let mut agent = Agent::new(provider, executor).with_pipeline(live_pipeline);
             // Honor the configured step, context, and mode settings.
             agent.max_steps = max_steps;
             agent.max_context_tokens = max_context_tokens;
@@ -1384,7 +1406,12 @@ impl AgentApp {
                 self.cfg.server_api_key.clone(),
             );
 
-        self.provider = build_provider(&self.cfg);
+        self.backend_seam.swap_from_config(&self.cfg);
+        self.provider = self.backend_seam.provider();
+        self.harness.emit(
+            "backend.swapped",
+            serde_json::json!({"kind": self.backend_seam.descriptor().kind, "model": self.cfg.model}),
+        );
         if let Some((bin, model_path, port, extra_args)) = gguf_launch_spec {
             self.start_gguf_launcher(bin, model_path, port, extra_args);
         } else {
@@ -2914,6 +2941,7 @@ impl AgentApp {
 
         ui.add_space(8.0);
         let snap = self.harness.snapshot();
+        let desc = self.backend_seam.descriptor();
         theme::tool_card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -2922,6 +2950,7 @@ impl AgentApp {
                     .size(13.0)
                     .color(theme::ACCENT),
             );
+            ui.label(format!("Backend seam: {} ({})", desc.kind, desc.endpoint));
             ui.label(format!("Active fibers: {}", snap.active_fibers.join(", ")));
             ui.label(format!(
                 "Tool catalog ({}): {}",
@@ -2938,6 +2967,28 @@ impl AgentApp {
                     .size(11.0)
                     .color(theme::TEXT_MUTED),
                 );
+            }
+            if self.run_counter > 1
+                && ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new("Branch session from previous turn").small(),
+                    )
+                    .clicked()
+            {
+                let target_run = self.run_counter.saturating_sub(1);
+                let entry = self
+                    .task_store
+                    .create_task(format!("Branch @ run {target_run}"), self.active_mode);
+                let dst = self.task_store.history_path_for(&self.data_dir, &entry.id);
+                if history::branch_history_until(&self.history_path, &dst, target_run).is_ok() {
+                    let _ = self.task_store.save(&self.tasks_path);
+                    self.switch_task(&entry.id);
+                    self.harness.emit(
+                        "session.branched",
+                        serde_json::json!({"up_to_run_id": target_run}),
+                    );
+                }
             }
         });
     }

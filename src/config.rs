@@ -143,6 +143,25 @@ impl AppConfig {
         }
     }
 
+    /// Load global config from `global_path`, then layer any optional
+    /// workspace-local overrides from `<workspace_root>/.ai-studio/profile.toml`
+    /// without mutating the global config file (v1.0 Profile & Patch Config).
+    pub fn load_with_workspace_profile(
+        global_path: impl AsRef<Path>,
+        workspace_root: impl AsRef<Path>,
+    ) -> Result<Self, ConfigError> {
+        let mut cfg = Self::load(global_path)?;
+        let profile_path = workspace_root
+            .as_ref()
+            .join(".ai-studio")
+            .join("profile.toml");
+        if let Ok(raw) = std::fs::read_to_string(&profile_path) {
+            let patch: WorkspaceProfile = toml::from_str(&raw)?;
+            patch.apply_to(&mut cfg);
+        }
+        Ok(cfg)
+    }
+
     /// Save config to `path` as TOML. Atomic (temp + fsync + rename, B-5) and
     /// owner-only (`0o600`, S-4).
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
@@ -180,4 +199,46 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("toml serialize error: {0}")]
     Serialize(#[from] toml::ser::Error),
+}
+
+/// Optional per-workspace config patch loaded from `<workspace>/.ai-studio/profile.toml`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceProfile {
+    pub model: Option<String>,
+    pub execution_env: Option<ExecutionEnv>,
+    pub docker_image: Option<String>,
+    pub command_allowlist: Option<Vec<String>>,
+    pub block_destructive: Option<bool>,
+    pub max_steps: Option<usize>,
+    pub max_context_tokens: Option<usize>,
+    pub tool_policy: Option<ToolPolicyMatrix>,
+}
+
+impl WorkspaceProfile {
+    pub fn apply_to(&self, cfg: &mut AppConfig) {
+        if let Some(m) = &self.model {
+            cfg.model = m.clone();
+        }
+        if let Some(env) = self.execution_env {
+            cfg.execution_env = env;
+        }
+        if let Some(img) = &self.docker_image {
+            cfg.docker_image = img.clone();
+        }
+        if let Some(allow) = &self.command_allowlist {
+            cfg.command_allowlist = allow.clone();
+        }
+        if let Some(b) = self.block_destructive {
+            cfg.block_destructive = b;
+        }
+        if let Some(s) = self.max_steps {
+            cfg.max_steps = s;
+        }
+        if let Some(c) = self.max_context_tokens {
+            cfg.max_context_tokens = c;
+        }
+        if let Some(p) = &self.tool_policy {
+            cfg.tool_policy = p.clone();
+        }
+    }
 }
