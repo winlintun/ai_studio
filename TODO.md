@@ -1,0 +1,86 @@
+# TODO — ai-studio-agent
+
+Living task list. Work top-down within a milestone; every item follows the
+repo rules in `AGENTS.md` (TDD, 2h time-boxes, commit–never-push, `error.md`
+append-only). Tick items only when `cargo test` is green and clippy/fmt are
+clean.
+
+---
+
+## v0.2 — "Own Models, Fully Wired" (next release)
+
+**Goal:** all three model sources (Ollama / GGUF / HuggingFace) usable
+end-to-end from the GUI. This completes the project's original promise —
+right now GGUF + HF exist as tested library code but have no UI.
+
+### 1. GGUF backend wiring
+- [ ] `Backend::Gguf { model_path, binary, port, extra_args }` in `src/config.rs` (+ TOML round-trip tests)
+- [ ] Auto-detect the llama.cpp server binary: `lu-llama-server` → `llama-server` → explicit path in Settings
+- [ ] Settings UI: `.gguf` file picker → on Apply, spawn `GgufLauncher`, `wait_ready`, then route chat through `OpenAiCompatClient` at `http://127.0.0.1:{port}`
+- [ ] Lifecycle: auto-stop the child process on app exit; "backend running" status line; stop button
+- [ ] Tests: config enum round-trip; launcher arg construction; health-wait against an in-process mock
+- **Acceptance:** pick a real `.gguf` in Settings → chat works → no orphan `llama-server` process after exit
+
+### 2. HuggingFace download panel
+- [ ] Settings section: repo id + GGUF filename inputs, "Download" button
+- [ ] Progress events → progress bar in the chat/status area (reuse `mpsc` bridge pattern)
+- [ ] `HF_TOKEN` support (read env var; forward as `Authorization: Bearer` header) + test with mock
+- [ ] Skip (with notice) when `target_path` already exists; "open cache folder" hint
+- **Acceptance:** download a small public GGUF from HF into the cache, then select it as a GGUF backend via item 1
+
+### 3. Model picker
+- [ ] `OllamaClient::list_models()` → `GET /api/tags` (TDD against mock server)
+- [ ] `OpenAiCompatClient::list_models()` → `GET /v1/models`
+- [ ] Settings: dropdown populated from the active backend, falls back to free-text when the backend is unreachable
+- **Acceptance:** with Ollama running, installed models appear and are selectable without typing
+
+### v0.2 release gate
+- [ ] Full suite green, clippy 0, fmt clean
+- [ ] README + PRD updated; `git commit` (no push)
+- [ ] Quick manual pass: one chat turn per backend (Ollama, GGUF, LAN peer)
+
+---
+
+## v0.3 — UX & Streaming (proposed)
+
+### 4. True token streaming
+- [ ] `LlmProvider::chat_stream` returning an event channel; Ollama NDJSON + OpenAI SSE parsing
+- [ ] Server mode: pass-through streaming instead of the single buffered chunk
+- [ ] GUI: live token rendering in the chat view; step events keep working
+- Largest item in this list — touches the provider trait; do it alone in its own session
+
+### 5. GUI basics
+- [ ] Cancel running turn (`AbortHandle` or `CancellationToken`; kill in-flight `execute`)
+- [ ] New Chat button (clears `transcript` + `chat`, keeps history file untouched)
+- [ ] Show tool `arguments` in the 🔧 inspector next to `result`
+- [ ] Multiline input (Enter = send, Shift+Enter = newline)
+
+---
+
+## v0.4 — Safety & Long Sessions (proposed)
+
+### 6. Command safety
+- [ ] Optional command allow-list / confirmation gate for destructive `execute` calls (config flag + GUI confirm dialog)
+- [ ] JSON-protocol tool-call fallback for small models without native function calling (parse tool-call blocks from `resp.content`, strict system prompt, tests)
+
+### 7. Context & storage management
+- [ ] Token/context budget: approximate count, drop/summarize oldest tool outputs first
+- [ ] History rotation (`history-YYYYMMDD.jsonl`) + compaction command
+- [ ] TOCTOU hardening: component-safe opens (`cap-std` or `openat`-style)
+- [ ] Server: per-IP rate limiting; explicitly reject `stream_options` / `response_format` with typed 400s
+
+---
+
+## Housekeeping (any release, small)
+
+- [ ] Move hardcoded constants into `AppConfig`: HTTP timeouts (5s/10s/600s), health poll (500ms), output cap (64 KiB), exec timeout (30s), history tail (200), semaphore permits (4)
+- [ ] `GgufLauncher::stop`: kill the process group like `tools.rs::execute` does (B-7 parity)
+- [ ] Persist original step numbers in history (Round 3 B-10 remainder)
+- [ ] Consider `cargo-udeps`/`cargo-machete` check in CI habits
+
+## Parking lot (ideas, no commitment)
+
+- Sub-agent spawning (parallel explore tasks) à la Coder
+- Skills directory for the agent (read files under `.coder/plans`-like folder)
+- PR creation / git integration tools
+- Vision input (image attachments) once a vision-capable local model is configured
