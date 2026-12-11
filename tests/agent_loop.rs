@@ -269,3 +269,51 @@ async fn agent_events_survive_backpressure() {
     assert_eq!(done, 2, "no StepDone may be dropped, got: {done}");
     assert_eq!(finished, 1, "Finished must never be dropped");
 }
+
+#[tokio::test]
+async fn agent_run_streaming_emits_tokens_and_step_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "payload-42").unwrap();
+
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: "checking".into(),
+            tool_calls: vec![tool_call(
+                "call_1",
+                "read_file",
+                json!({"path": "note.txt"}),
+            )],
+        },
+        ChatResponse::text("done answer"),
+    ]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let outcome = agent
+        .run_streaming("m", &[Message::user("go")], &tx)
+        .await
+        .expect("streaming run completes");
+    drop(tx);
+    assert_eq!(outcome.final_text, "done answer");
+
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    use ai_studio_agent::agent::runner::AgentEvent::*;
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Token(t) if t == "done answer")));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        StepDone {
+            tool_name,
+            arguments,
+            result,
+            ..
+        } if tool_name == "read_file" && arguments["path"] == "note.txt" && result.contains("payload-42")
+    )));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Finished { final_text, .. } if final_text == "done answer")));
+}

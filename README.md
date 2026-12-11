@@ -73,7 +73,7 @@ capped at 64 KiB (in-code constant) with a `[truncated]` notice.
 ## Development
 
 ```bash
-cargo test        # 98 tests — provider clients, sandbox, agent loop, server, downloader, launcher, config, history
+cargo test        # 101 tests — provider clients, streaming, sandbox, agent loop, server, downloader, launcher, config, history
 cargo clippy      # clean
 cargo fmt         # rustfmt
 ```
@@ -92,5 +92,5 @@ HTTP servers (axum) — no network or real model needed.
 - [x] egui chat GUI with tool-call inspector (history restore, no duplicate persistence)
 - [x] GGUF backend GUI wiring (auto-detect `lu-llama-server`/`llama-server`, auto-stop on exit)
 - [x] HF download UI panel (`HF_TOKEN` auth, progress bar, skip-when-cached) + model picker (`/api/tags`, `/v1/models`)
-- [ ] Token streaming (SSE) in the chat view
+- [x] Token streaming (Ollama NDJSON + OpenAI SSE + GUI live rendering) & GUI basics (Stop/Cancel, New Chat, tool arguments, multiline input)
 - [ ] macOS/Windows (out of scope for v0.1)

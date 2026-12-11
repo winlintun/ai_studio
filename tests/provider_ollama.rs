@@ -193,3 +193,43 @@ async fn ollama_list_models_parses_api_tags() {
     let models = client.list_models().await.expect("list_models ok");
     assert_eq!(models, vec!["qwen2.5-coder:7b", "llama3.2:3b"]);
 }
+
+// ---- v0.3: True NDJSON token streaming -------------------------------------
+
+#[tokio::test]
+async fn ollama_chat_stream_emits_tokens_and_done() {
+    use ai_studio_agent::provider::StreamEvent;
+
+    let app = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(|| async {
+            let ndjson = concat!(
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"hel\"},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"lo!\"},\"done\":false}\n",
+                "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}\n"
+            );
+            axum::response::Response::builder()
+                .header("content-type", "application/x-ndjson")
+                .body(axum::body::Body::from(ndjson))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = OllamaClient::new(format!("http://{addr}"));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let resp = client
+        .chat_stream(&sample_request(), tx)
+        .await
+        .expect("stream ok");
+    assert_eq!(resp.content, "hello!");
+
+    let mut tokens = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let StreamEvent::Token(t) = ev;
+        tokens.push(t);
+    }
+    assert_eq!(tokens, vec!["hel", "lo!"]);
+}

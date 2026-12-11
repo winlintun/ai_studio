@@ -64,6 +64,8 @@ enum ChatLine {
     Tool {
         /// Pre-rendered header (P-5: no per-frame formatting).
         header: String,
+        /// Optional formatted JSON arguments shown in the inspector (v0.3).
+        arguments: Option<String>,
         result: String,
     },
     Status(String),
@@ -82,6 +84,10 @@ pub struct AgentApp {
     input: String,
     busy: bool,
     pending: Option<tokio::sync::mpsc::Receiver<AgentEvent>>,
+    /// Abort handle for cancelling an in-flight agent run (v0.3 item 5).
+    abort_handle: Option<tokio::task::AbortHandle>,
+    /// Index in `chat` of the currently-streaming assistant bubble (v0.3 item 4).
+    streaming_idx: Option<usize>,
     run_counter: u64,
     /// Server settings the currently-running server task was started with
     /// (S-8: warn when Apply changes them).
@@ -181,6 +187,8 @@ impl AgentApp {
             input: String::new(),
             busy: false,
             pending: None,
+            abort_handle: None,
+            streaming_idx: None,
             run_counter,
             running_server,
             edit_model: cfg.model.clone(),
@@ -235,6 +243,7 @@ impl AgentApp {
                         "🔧 {} (restored call)",
                         msg.tool_name.clone().unwrap_or_else(|| "tool-call".into())
                     ),
+                    arguments: None,
                     result: msg.content.clone(),
                 },
                 "tool" => ChatLine::Tool {
@@ -244,6 +253,7 @@ impl AgentApp {
                             .clone()
                             .unwrap_or_else(|| "tool-result".into())
                     ),
+                    arguments: None,
                     result: msg.content.clone(),
                 },
                 _ => ChatLine::Status(msg.content.clone()),
@@ -280,7 +290,8 @@ impl AgentApp {
         let run_id = self.run_counter;
         let history_path = self.history_path.clone();
 
-        self.rt.spawn(async move {
+        self.streaming_idx = None;
+        let handle = self.rt.spawn(async move {
             let mut agent = Agent::new(provider, executor);
             // Honor the configured step budget (error.md 2.5).
             agent.max_steps = max_steps;
@@ -291,10 +302,19 @@ impl AgentApp {
             // surfaces panics instead of silently disconnecting.
             let (inner_tx, mut inner_rx) = tokio::sync::mpsc::channel::<AgentEvent>(64);
             let run = tokio::spawn(async move {
-                let outcome = agent.run_with_events(&model, &messages, &inner_tx).await;
+                let outcome = agent.run_streaming(&model, &messages, &inner_tx).await;
                 drop(inner_tx);
                 outcome
             });
+            // Ensure cancelling the outer bridge task also aborts the inner
+            // agent task (killing any in-flight `execute` child process).
+            struct AbortOnDrop(tokio::task::AbortHandle);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _abort_guard = AbortOnDrop(run.abort_handle());
 
             let mut finished: Option<AgentEvent> = None;
             while let Some(ev) = inner_rx.recv().await {
@@ -349,26 +369,72 @@ impl AgentApp {
                 }
             }
         });
+        self.abort_handle = Some(handle.abort_handle());
+    }
+
+    fn cancel_run(&mut self) {
+        if !self.busy {
+            return;
+        }
+        if let Some(handle) = self.abort_handle.take() {
+            handle.abort();
+        }
+        self.pending = None;
+        self.streaming_idx = None;
+        self.busy = false;
+        if self.transcript.last().is_some_and(|m| m.role == Role::User) {
+            self.transcript.pop();
+        }
+        self.chat
+            .push(ChatLine::Status("⏹ cancelled by user".into()));
+    }
+
+    fn new_chat(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.transcript.clear();
+        self.streaming_idx = None;
+        self.chat = vec![ChatLine::Status(
+            "🆕 new chat started (history file preserved)".into(),
+        )];
     }
 
     fn drain_events(&mut self) {
         if let Some(rx) = &mut self.pending {
             loop {
                 match rx.try_recv() {
+                    Ok(AgentEvent::Token(delta)) => {
+                        if let Some(idx) = self.streaming_idx {
+                            if let Some(ChatLine::Assistant(buf)) = self.chat.get_mut(idx) {
+                                buf.push_str(&delta);
+                            } else {
+                                self.streaming_idx = Some(self.chat.len());
+                                self.chat.push(ChatLine::Assistant(delta));
+                            }
+                        } else {
+                            self.streaming_idx = Some(self.chat.len());
+                            self.chat.push(ChatLine::Assistant(delta));
+                        }
+                    }
                     Ok(AgentEvent::StepStarted {
                         step, tool_name, ..
                     }) => {
+                        self.streaming_idx = None;
                         self.chat
                             .push(ChatLine::Status(format!("▶ step {step}: {tool_name} …")));
                     }
                     Ok(AgentEvent::StepDone {
                         step,
                         tool_name,
+                        arguments,
                         result,
                     }) => {
+                        let args_str = serde_json::to_string_pretty(&arguments).ok();
                         self.chat.push(ChatLine::Tool {
                             // P-5: header built once, not per frame.
                             header: format!("🔧 {tool_name} (step {step})"),
+                            arguments: args_str,
                             result,
                         });
                     }
@@ -381,7 +447,16 @@ impl AgentApp {
                             .into_iter()
                             .filter(|m| m.role != Role::System)
                             .collect();
-                        self.chat.push(ChatLine::Assistant(final_text));
+                        if let Some(idx) = self.streaming_idx.take() {
+                            if let Some(ChatLine::Assistant(buf)) = self.chat.get_mut(idx) {
+                                *buf = final_text;
+                            } else {
+                                self.chat.push(ChatLine::Assistant(final_text));
+                            }
+                        } else {
+                            self.chat.push(ChatLine::Assistant(final_text));
+                        }
+                        self.abort_handle = None;
                         self.busy = false;
                     }
                     Ok(AgentEvent::Notice(text)) => {
@@ -393,11 +468,15 @@ impl AgentApp {
                         if self.transcript.last().is_some_and(|m| m.role == Role::User) {
                             self.transcript.pop();
                         }
+                        self.streaming_idx = None;
+                        self.abort_handle = None;
                         self.chat.push(ChatLine::Status(format!("✖ {error}")));
                         self.busy = false;
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        self.streaming_idx = None;
+                        self.abort_handle = None;
                         self.busy = false;
                         break;
                     }
@@ -927,6 +1006,14 @@ impl AgentApp {
             if self.gguf_running && ui.small_button("⏹ Stop GGUF").clicked() {
                 self.stop_gguf_async();
             }
+            ui.separator();
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("🆕 New Chat").small())
+                .on_hover_text("Clear current chat (history.jsonl stays untouched)")
+                .clicked()
+            {
+                self.new_chat();
+            }
         });
         if let Some(p) = self.hf_progress {
             if self.hf_downloading {
@@ -972,10 +1059,19 @@ impl AgentApp {
                                 ui.label(text.as_str());
                             });
                         }
-                        ChatLine::Tool { header, result } => {
+                        ChatLine::Tool {
+                            header,
+                            arguments,
+                            result,
+                        } => {
                             egui::CollapsingHeader::new(header.as_str())
                                 .default_open(result.len() < 400)
                                 .show(ui, |ui| {
+                                    if let Some(args) = arguments {
+                                        ui.small("arguments:");
+                                        ui.label(egui::RichText::new(args.as_str()).monospace());
+                                        ui.separator();
+                                    }
                                     ui.label(egui::RichText::new(result.as_str()).monospace());
                                 });
                         }
@@ -994,16 +1090,32 @@ impl AgentApp {
             let hint = if self.busy {
                 "agent is working…"
             } else {
-                "describe a coding task…"
+                "describe a coding task… (Enter to send, Shift+Enter for newline)"
             };
-            let output = egui::TextEdit::singleline(&mut self.input)
+            let plain_enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+            let output = egui::TextEdit::multiline(&mut self.input)
                 .hint_text(hint)
-                .desired_width(ui.available_width() - 80.0)
+                .desired_rows(2)
+                .desired_width((ui.available_width() - 96.0).max(120.0))
                 .show(ui);
-            let submit_clicked = ui.button("Send ➤").clicked();
-            let enter_pressed =
-                output.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (submit_clicked || enter_pressed) && !self.busy {
+            let mut submit = false;
+            if self.busy {
+                if ui.button("⏹ Stop").clicked() {
+                    self.cancel_run();
+                }
+            } else {
+                if ui.button("Send ➤").clicked() {
+                    submit = true;
+                }
+                if output.response.has_focus() && plain_enter {
+                    // Multiline TextEdit inserted a trailing newline on Enter; strip it before sending.
+                    if self.input.ends_with('\n') {
+                        self.input.pop();
+                    }
+                    submit = true;
+                }
+            }
+            if submit && !self.busy {
                 self.send();
                 ui.ctx().memory_mut(|m| m.request_focus(output.response.id));
             }

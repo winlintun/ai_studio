@@ -130,6 +130,13 @@ pub enum ProviderError {
     NotImplemented,
 }
 
+/// Live streaming event emitted by [`LlmProvider::chat_stream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEvent {
+    /// Incremental assistant text delta.
+    Token(String),
+}
+
 /// Backend-agnostic chat interface.
 #[async_trait::async_trait]
 pub trait LlmProvider: Send + Sync {
@@ -137,6 +144,19 @@ pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
     /// Non-streaming chat round-trip.
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError>;
+    /// Streaming chat round-trip: emits live [`StreamEvent::Token`] deltas
+    /// through `events` and returns the complete assembled [`ChatResponse`].
+    async fn chat_stream(
+        &self,
+        req: &ChatRequest,
+        events: tokio::sync::mpsc::Sender<StreamEvent>,
+    ) -> Result<ChatResponse, ProviderError> {
+        let resp = self.chat(req).await?;
+        if !resp.content.is_empty() {
+            let _ = events.send(StreamEvent::Token(resp.content.clone())).await;
+        }
+        Ok(resp)
+    }
     /// List available model identifiers from the backend (for GUI model picker).
     async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
         Ok(Vec::new())
@@ -151,6 +171,13 @@ impl<T: LlmProvider + ?Sized> LlmProvider for std::sync::Arc<T> {
     }
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
         (**self).chat(req).await
+    }
+    async fn chat_stream(
+        &self,
+        req: &ChatRequest,
+        events: tokio::sync::mpsc::Sender<StreamEvent>,
+    ) -> Result<ChatResponse, ProviderError> {
+        (**self).chat_stream(req, events).await
     }
     async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
         (**self).list_models().await

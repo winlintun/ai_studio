@@ -1,7 +1,7 @@
 //! Agent loop (代理迴圈) — model → tool calls → execute → results → model,
 //! until a final answer or the step limit.
 
-use crate::provider::{ChatRequest, LlmProvider, Message, ProviderError};
+use crate::provider::{ChatRequest, LlmProvider, Message, ProviderError, StreamEvent};
 
 use super::tools::{ToolError, ToolExecutor};
 
@@ -31,9 +31,11 @@ pub enum AgentError {
     MaxStepsExceeded(usize),
 }
 
-/// Live progress events emitted by [`Agent::run_with_events`].
+/// Live progress events emitted by [`Agent::run_with_events`] / [`Agent::run_streaming`].
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
+    /// Incremental assistant text token (emitted by [`Agent::run_streaming`]).
+    Token(String),
     StepStarted {
         step: usize,
         tool_name: String,
@@ -42,6 +44,7 @@ pub enum AgentEvent {
     StepDone {
         step: usize,
         tool_name: String,
+        arguments: serde_json::Value,
         result: String,
     },
     /// Final answer with the full expanded transcript (for persistence/continuation).
@@ -77,17 +80,28 @@ impl<P: LlmProvider> Agent<P> {
     /// Tool *failures* are reported back to the model as `[tool error]` messages
     /// instead of aborting the run. This variant emits no events.
     pub async fn run(&self, model: &str, messages: &[Message]) -> Result<AgentOutcome, AgentError> {
-        self.run_inner(model, messages, None).await
+        self.run_inner(model, messages, None, false).await
     }
 
-    /// Like [`Agent::run`] but streams live [`AgentEvent`]s as work happens.
+    /// Like [`Agent::run`] but streams live step [`AgentEvent`]s as work happens.
     pub async fn run_with_events(
         &self,
         model: &str,
         messages: &[Message],
         events: &tokio::sync::mpsc::Sender<AgentEvent>,
     ) -> Result<AgentOutcome, AgentError> {
-        self.run_inner(model, messages, Some(events)).await
+        self.run_inner(model, messages, Some(events), false).await
+    }
+
+    /// Like [`Agent::run_with_events`] but also streams live [`AgentEvent::Token`]
+    /// deltas from [`LlmProvider::chat_stream`].
+    pub async fn run_streaming(
+        &self,
+        model: &str,
+        messages: &[Message],
+        events: &tokio::sync::mpsc::Sender<AgentEvent>,
+    ) -> Result<AgentOutcome, AgentError> {
+        self.run_inner(model, messages, Some(events), true).await
     }
 
     /// Send one event if an event channel is attached.
@@ -105,6 +119,7 @@ impl<P: LlmProvider> Agent<P> {
         model: &str,
         messages: &[Message],
         events: Option<&tokio::sync::mpsc::Sender<AgentEvent>>,
+        stream_tokens: bool,
     ) -> Result<AgentOutcome, AgentError> {
         let tools = ToolExecutor::specs();
         let mut transcript = messages.to_vec();
@@ -117,7 +132,23 @@ impl<P: LlmProvider> Agent<P> {
                 tools: tools.clone(),
                 ..Default::default()
             };
-            let resp = self.provider.chat(&req).await?;
+            let resp = if stream_tokens {
+                if let Some(ev_tx) = events {
+                    let (tok_tx, mut tok_rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+                    let chat_fut = self.provider.chat_stream(&req, tok_tx);
+                    let fwd_fut = async {
+                        while let Some(StreamEvent::Token(delta)) = tok_rx.recv().await {
+                            let _ = ev_tx.send(AgentEvent::Token(delta)).await;
+                        }
+                    };
+                    let (res, ()) = tokio::join!(chat_fut, fwd_fut);
+                    res?
+                } else {
+                    self.provider.chat(&req).await?
+                }
+            } else {
+                self.provider.chat(&req).await?
+            };
 
             // No tool calls → final answer.
             if resp.tool_calls.is_empty() {
@@ -171,6 +202,7 @@ impl<P: LlmProvider> Agent<P> {
                     AgentEvent::StepDone {
                         step,
                         tool_name: tc.name.clone(),
+                        arguments: tc.arguments.clone(),
                         result,
                     },
                 )

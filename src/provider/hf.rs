@@ -119,6 +119,14 @@ impl HfDownloader {
         Self::validate_name(file)?;
         let url = self.url_for(repo, file);
         let target = self.target_path(repo, file);
+        if tokio::fs::try_exists(&target).await? {
+            let size = tokio::fs::metadata(&target).await?.len();
+            let _ = progress.try_send(DownloadProgress {
+                downloaded: size,
+                total: Some(size),
+            });
+            return Ok(target);
+        }
         let partial = self.partial_path(repo, file);
         if let Some(parent) = target.parent() {
             tokio::fs::create_dir_all(parent).await?;

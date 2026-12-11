@@ -237,3 +237,49 @@ async fn openai_list_models_parses_v1_models_with_auth() {
         Some("Bearer lan-key")
     );
 }
+
+// ---- v0.3: True SSE token streaming ----------------------------------------
+
+#[tokio::test]
+async fn openai_chat_stream_emits_tokens_and_reassembles_tool_calls() {
+    use ai_studio_agent::provider::StreamEvent;
+
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hi \"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"there\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_42\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(axum::body::Body::from(sse))
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = OpenAiCompatClient::new(format!("http://{addr}"), None);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let resp = client
+        .chat_stream(&sample_request(), tx)
+        .await
+        .expect("stream ok");
+    assert_eq!(resp.content, "hi there");
+    assert_eq!(resp.tool_calls.len(), 1);
+    assert_eq!(resp.tool_calls[0].id, "call_42");
+    assert_eq!(resp.tool_calls[0].name, "read_file");
+    assert_eq!(resp.tool_calls[0].arguments["path"], "a.txt");
+
+    let mut tokens = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let StreamEvent::Token(t) = ev;
+        tokens.push(t);
+    }
+    assert_eq!(tokens, vec!["hi ", "there"]);
+}
