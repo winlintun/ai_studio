@@ -198,6 +198,8 @@ pub struct AgentApp {
     active_task_id: Option<String>,
     /// Task currently executing in the background (allows viewing other tasks while busy).
     running_task_id: Option<String>,
+    /// Search/filter query for the left session sidebar (Qwen Code desktop style).
+    task_filter: String,
 
     // v0.6 File Viewer + Git Review + Snapshots state.
     workspace_files: Vec<String>,
@@ -375,6 +377,7 @@ impl AgentApp {
             task_store,
             active_task_id: None,
             running_task_id: None,
+            task_filter: String::new(),
             workspace_files: Vec::new(),
             file_filter: String::new(),
             selected_file: None,
@@ -1820,9 +1823,39 @@ impl AgentApp {
 
     fn task_sidebar(&mut self, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
+            // Active workspace switcher card (Qwen Code desktop style).
+            let ws_name = self
+                .cfg
+                .workspace_root
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace")
+                .to_string();
+            egui::Frame::new()
+                .fill(theme::BG_SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("📁 {ws_name}"))
+                                .strong()
+                                .size(12.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .on_hover_text(self.cfg.workspace_root.display().to_string());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Switch…").clicked() {
+                                self.browse_linux_path(true);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(6.0);
+
             if ui
-                .add_enabled(
-                    !self.busy,
+                .add(
                     egui::Button::new(
                         egui::RichText::new("+ New task")
                             .strong()
@@ -1835,14 +1868,27 @@ impl AgentApp {
             {
                 self.create_new_task();
             }
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Recent tasks")
-                    .size(11.5)
-                    .color(theme::TEXT_MUTED),
+            ui.add_space(6.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.task_filter)
+                    .hint_text("Search sessions…")
+                    .desired_width(ui.available_width()),
             );
+            ui.add_space(4.0);
+            let counts = self.task_store.kanban_counts();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "RUN {} · DONE {} · TODO {}",
+                        counts.running, counts.done, counts.todo
+                    ))
+                    .size(10.5)
+                    .color(theme::TEXT_MUTED),
+                );
+            });
             ui.separator();
 
+            let query = self.task_filter.trim().to_lowercase();
             let mut clicked_id: Option<String> = None;
             egui::ScrollArea::vertical()
                 .auto_shrink([false; 2])
@@ -1857,6 +1903,9 @@ impl AgentApp {
                         );
                     }
                     for task in self.task_store.tasks.iter().rev() {
+                        if !query.is_empty() && !task.title.to_lowercase().contains(&query) {
+                            continue;
+                        }
                         let is_active = self.active_task_id.as_deref() == Some(task.id.as_str());
                         let bg = if is_active {
                             theme::BG_USER
@@ -3882,10 +3931,28 @@ impl AgentApp {
                             self.active_mode = mode;
                         }
                     }
-                    ui.add_space(8.0);
+                    ui.separator();
+                    for skill_cmd in ["/review", "/bugfix", "/test", "/plan"] {
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                egui::Button::new(
+                                    egui::RichText::new(skill_cmd)
+                                        .size(11.0)
+                                        .color(theme::ACCENT_HOVER),
+                                )
+                                .fill(theme::BG_SURFACE),
+                            )
+                            .on_hover_text(format!("Insert built-in {skill_cmd} skill"))
+                            .clicked()
+                        {
+                            self.input = format!("{skill_cmd} ");
+                        }
+                    }
+                    ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
-                            "Enter to send · Shift+Enter newline · @path attaches file",
+                            "Enter send · Shift+Enter newline · @path attach · /skill",
                         )
                         .size(11.0)
                         .color(theme::TEXT_MUTED),

@@ -1,30 +1,31 @@
 //! Visual theme tokens and styling for `ai-studio-agent` (egui).
 //!
-//! Slate-Obsidian workbench palette: deep slate surfaces, crisp cobalt accent,
-//! generous spacing, and readable typography.
+//! Qwen-inspired Indigo-Obsidian workbench palette: deep obsidian canvas,
+//! crisp charcoal surfaces, violet-indigo accent, generous spacing, and
+//! clean developer typography.
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Stroke, TextStyle, Visuals};
 
-/// Core color tokens.
-pub const BG_CANVAS: Color32 = Color32::from_rgb(0x14, 0x17, 0x1D);
-pub const BG_SURFACE: Color32 = Color32::from_rgb(0x1C, 0x20, 0x29);
-pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x23, 0x28, 0x34);
-pub const BG_USER: Color32 = Color32::from_rgb(0x1F, 0x2D, 0x45);
-pub const BG_TOOL: Color32 = Color32::from_rgb(0x17, 0x1B, 0x22);
+/// Core color tokens (Indigo-Obsidian).
+pub const BG_CANVAS: Color32 = Color32::from_rgb(0x0D, 0x0F, 0x14);
+pub const BG_SURFACE: Color32 = Color32::from_rgb(0x15, 0x18, 0x21);
+pub const BG_ELEVATED: Color32 = Color32::from_rgb(0x1D, 0x21, 0x2E);
+pub const BG_USER: Color32 = Color32::from_rgb(0x1C, 0x1F, 0x36);
+pub const BG_TOOL: Color32 = Color32::from_rgb(0x11, 0x14, 0x1B);
 
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x2A, 0x31, 0x40);
-pub const BORDER_USER: Color32 = Color32::from_rgb(0x36, 0x52, 0x80);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x24, 0x29, 0x38);
+pub const BORDER_USER: Color32 = Color32::from_rgb(0x46, 0x42, 0x8A);
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x4E, 0x8D, 0xF5);
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x66, 0x9E, 0xFA);
-pub const SUCCESS: Color32 = Color32::from_rgb(0x42, 0xB8, 0x83);
-pub const WARNING: Color32 = Color32::from_rgb(0xE5, 0xA9, 0x3C);
-pub const DANGER: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x5A);
+pub const ACCENT: Color32 = Color32::from_rgb(0x6C, 0x63, 0xFF);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(0x81, 0x79, 0xFF);
+pub const SUCCESS: Color32 = Color32::from_rgb(0x34, 0xD3, 0x99);
+pub const WARNING: Color32 = Color32::from_rgb(0xFB, 0xBF, 0x24);
+pub const DANGER: Color32 = Color32::from_rgb(0xF8, 0x71, 0x71);
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xE6, 0xEA, 0xF2);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8B, 0x95, 0xA7);
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xEC, 0xEF, 0xF7);
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x8C, 0x95, 0xAA);
 
-/// Apply the Slate-Obsidian theme once to the egui context.
+/// Apply the Indigo-Obsidian theme once to the egui context.
 pub fn apply(ctx: &egui::Context) {
     let mut visuals = Visuals::dark();
     visuals.panel_fill = BG_CANVAS;
@@ -32,13 +33,13 @@ pub fn apply(ctx: &egui::Context) {
     visuals.extreme_bg_color = BG_TOOL;
     visuals.faint_bg_color = BG_SURFACE;
     visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x4E, 0x8D, 0xF5, 0x55);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x6C, 0x63, 0xFF, 0x55);
     visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    visuals.hyperlink_color = ACCENT;
+    visuals.hyperlink_color = ACCENT_HOVER;
     visuals.warn_fg_color = WARNING;
     visuals.error_fg_color = DANGER;
 
-    let radius = CornerRadius::same(7);
+    let radius = CornerRadius::same(8);
     visuals.widgets.noninteractive.bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.weak_bg_fill = BG_SURFACE;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
