@@ -21,6 +21,133 @@ pub struct AutomationRule {
     pub enabled: bool,
 }
 
+impl AutomationRule {
+    /// Interval duration derived from `interval_minutes` (minimum 1 minute).
+    pub fn interval_duration(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.interval_minutes.max(1) * 60)
+    }
+}
+
+/// Statistics returned when a scheduled `/loop` stops (v2.0 M1).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScheduledRunStats {
+    pub runs_completed: usize,
+    pub ticks_skipped_overlap: usize,
+}
+
+/// Handle to a running background `/loop` scheduler with overlap protection and cancellation.
+pub struct ScheduledLoopHandle {
+    cancel_tx: tokio::sync::watch::Sender<bool>,
+    next_run_unix: Arc<std::sync::atomic::AtomicU64>,
+    join: tokio::task::JoinHandle<ScheduledRunStats>,
+}
+
+impl ScheduledLoopHandle {
+    /// Approximate Unix timestamp (seconds) of the next scheduled tick.
+    pub fn next_run_unix(&self) -> u64 {
+        self.next_run_unix
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Signal the background scheduler to stop cleanly.
+    pub fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
+    /// Wait for the scheduler task to finish and return run statistics.
+    pub async fn join(self) -> ScheduledRunStats {
+        self.join.await.unwrap_or_default()
+    }
+}
+
+/// Spawn a Tokio interval scheduler (`/loop`, v2.0 M1) with atomic overlap protection:
+/// if a previous execution is still in progress when the next tick arrives, the
+/// tick is skipped rather than spawning concurrent overlapping runs.
+pub fn spawn_scheduled_loop<F, Fut>(
+    interval: std::time::Duration,
+    max_runs: Option<usize>,
+    task: F,
+) -> ScheduledLoopHandle
+where
+    F: Fn(usize) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+    let next_run_unix = Arc::new(AtomicU64::new(0));
+    let next_clone = next_run_unix.clone();
+    let task = Arc::new(task);
+
+    let join = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval.max(std::time::Duration::from_millis(1)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let running = Arc::new(AtomicBool::new(false));
+        let mut stats = ScheduledRunStats::default();
+        let mut run_index = 0usize;
+
+        loop {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            next_clone.store(
+                now_secs.saturating_add(interval.as_secs()),
+                Ordering::Relaxed,
+            );
+
+            tokio::select! {
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if *cancel_rx.borrow() {
+                        break;
+                    }
+                    if let Some(limit) = max_runs {
+                        if stats.runs_completed >= limit {
+                            break;
+                        }
+                    }
+                    if running.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                        stats.ticks_skipped_overlap += 1;
+                        continue;
+                    }
+                    run_index += 1;
+                    let idx = run_index;
+                    let running_flag = running.clone();
+                    let task_fn = task.clone();
+                    // Spawn task so tick loop stays responsive and can detect overlaps.
+                    tokio::spawn(async move {
+                        task_fn(idx).await;
+                        running_flag.store(false, Ordering::SeqCst);
+                    });
+                    stats.runs_completed += 1;
+                    if let Some(limit) = max_runs {
+                        if stats.runs_completed >= limit {
+                            // Wait briefly for final run to clear flag before returning.
+                            while running.load(Ordering::SeqCst) {
+                                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        stats
+    });
+
+    ScheduledLoopHandle {
+        cancel_tx,
+        next_run_unix,
+        join,
+    }
+}
+
 /// Persistent store for local automations (`automations.json`, atomic `0600`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationStore {

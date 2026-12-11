@@ -29,6 +29,9 @@ cargo fmt                    # run before committing; fmt --check must pass
 3. **Small, targeted patches.** Review your diff before committing.
 4. **Commit, never push.** The owner pushes.
 5. **`error.md` is append-only.** When fixing a documented item, append a Fix Log entry with the fixer's name and date; do not rewrite the original audit text above it.
+6. **Self-verify end-to-end (CEO does not test manually).** Every feature or UI/runtime fix must ship with automated integration tests covering real failure paths (provider error bodies, tool fallbacks, symlink containment, state transitions) and pass `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+7. **Complete work end-to-end & surface real errors.** Never stop at partial scaffolding or swallow upstream error bodies (e.g., Ollama/OpenAI HTTP 400/500 JSON errors must be surfaced and retried cleanly when tools are unsupported).
+8. **Clean-room reference only.** When referencing external projects (`QwenLM/qwen-code`, `Piebald-AI/gemini-cli-desktop`, `iOfficeAI/AionUi`, `docs.qoder.com`), adopt architectural concepts and UX patterns only — never copy external source code.
 
 ## Architecture map
 

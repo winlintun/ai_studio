@@ -485,3 +485,48 @@ async fn expand_file_mentions_detailed_handles_brackets_dots_dirs_and_missing() 
     assert!(attached.contains(&"src/".to_string()));
     assert_eq!(missing, vec!["missing.txt".to_string()]);
 }
+
+#[tokio::test]
+async fn goal_verifier_iterates_until_independent_check_passes() {
+    use ai_studio_agent::agent::runner::GoalVerifyConfig;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Round 1: model writes incomplete content ("draft").
+    // Verifier (`grep -q READY status.txt`) fails -> feeds failure back to model.
+    // Round 2: model writes "READY" -> verifier succeeds!
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "g1".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({"path": "status.txt", "content": "draft"}),
+            }],
+        },
+        ChatResponse::text("wrote initial draft"),
+        ChatResponse {
+            content: String::new(),
+            tool_calls: vec![ToolCall {
+                id: "g2".into(),
+                name: "write_file".into(),
+                arguments: serde_json::json!({"path": "status.txt", "content": "READY"}),
+            }],
+        },
+        ChatResponse::text("fixed status to READY"),
+    ]);
+
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path()));
+    let cfg = GoalVerifyConfig::new("grep -q READY status.txt", 3);
+    let res = agent
+        .run_until_verified("m", &[Message::user("Make status.txt READY")], &cfg)
+        .await
+        .expect("goal verify run ok");
+
+    assert!(res.verified, "expected verifier to pass on round 2");
+    assert_eq!(res.rounds, 2);
+    assert_eq!(res.outcome.final_text, "fixed status to READY");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("status.txt")).unwrap(),
+        "READY"
+    );
+}

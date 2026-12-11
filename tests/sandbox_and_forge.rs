@@ -254,3 +254,45 @@ async fn forge_workers_inherit_executor_policy_and_tool_pipeline() {
         "Forge worker must not bypass ToolPolicyMatrix / ToolPipeline"
     );
 }
+
+#[tokio::test]
+async fn scheduled_loop_runs_with_overlap_protection_and_cancels_cleanly() {
+    use ai_studio_agent::agent::automation::spawn_scheduled_loop;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let max_concurrent = Arc::new(AtomicUsize::new(0));
+    let total_execs = Arc::new(AtomicUsize::new(0));
+
+    let active_c = active.clone();
+    let max_c = max_concurrent.clone();
+    let total_c = total_execs.clone();
+
+    // Tick every 10ms, but each execution takes 35ms -> guarantees overlap ticks are skipped!
+    let handle = spawn_scheduled_loop(Duration::from_millis(10), Some(2), move |_run_idx| {
+        let active = active_c.clone();
+        let max_c = max_c.clone();
+        let total = total_c.clone();
+        async move {
+            let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+            max_c.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            total.fetch_add(1, Ordering::SeqCst);
+            active.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+
+    let stats = handle.join().await;
+    assert_eq!(stats.runs_completed, 2);
+    assert_eq!(total_execs.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        max_concurrent.load(Ordering::SeqCst),
+        1,
+        "scheduled loop must never overlap concurrent runs"
+    );
+    assert!(
+        stats.ticks_skipped_overlap >= 1,
+        "expected at least 1 skipped overlap tick, got: {stats:?}"
+    );
+}

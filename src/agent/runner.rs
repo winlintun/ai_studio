@@ -78,6 +78,34 @@ pub struct AgentOutcome {
     pub messages: Vec<Message>,
 }
 
+/// Configuration for an independent `/goal` verifier loop (v2.0 M1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoalVerifyConfig {
+    /// Shell verification command run through the sandboxed `ToolExecutor`
+    /// after each agent pass (e.g. `cargo test`, `pytest`, `test -f done.txt`).
+    pub verify_command: String,
+    /// Maximum agent + verify rounds before stopping.
+    pub max_verify_rounds: usize,
+}
+
+impl GoalVerifyConfig {
+    pub fn new(verify_command: impl Into<String>, max_verify_rounds: usize) -> Self {
+        Self {
+            verify_command: verify_command.into(),
+            max_verify_rounds: max_verify_rounds.max(1),
+        }
+    }
+}
+
+/// Result of [`Agent::run_until_verified`].
+#[derive(Debug, Clone)]
+pub struct GoalVerifyOutcome {
+    pub outcome: AgentOutcome,
+    pub verified: bool,
+    pub rounds: usize,
+    pub last_verify_output: String,
+}
+
 /// Errors from the agent loop.
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -157,6 +185,77 @@ impl<P: LlmProvider> Agent<P> {
     /// instead of aborting the run. This variant emits no events.
     pub async fn run(&self, model: &str, messages: &[Message]) -> Result<AgentOutcome, AgentError> {
         self.run_inner(model, messages, None, false).await
+    }
+
+    /// Run the agent in a verifiable `/goal` loop (v2.0 M1): after each pass, runs
+    /// `cfg.verify_command` independently through `self.executor` (inheriting the
+    /// configured sandbox, policy, timeout, and output cap). If verification fails,
+    /// feeds the verifier output back into the transcript and iterates until it
+    /// passes or `cfg.max_verify_rounds` is reached.
+    pub async fn run_until_verified(
+        &self,
+        model: &str,
+        messages: &[Message],
+        cfg: &GoalVerifyConfig,
+    ) -> Result<GoalVerifyOutcome, AgentError> {
+        let mut transcript = messages.to_vec();
+        let mut all_steps: Vec<StepLog> = Vec::new();
+        let rounds_limit = cfg.max_verify_rounds.max(1);
+
+        for round in 1..=rounds_limit {
+            let outcome = self.run(model, &transcript).await?;
+            all_steps.extend(outcome.steps.clone());
+            transcript = outcome.messages.clone();
+
+            let verify_res = self
+                .executor
+                .execute(
+                    "execute",
+                    &serde_json::json!({ "command": cfg.verify_command }),
+                )
+                .await;
+
+            let (passed, output) = match verify_res {
+                Ok(out) => {
+                    let ok = !out.contains("\n[exit ") && !out.starts_with("[exit ");
+                    (ok, out)
+                }
+                Err(e) => (false, format!("[verifier error: {e}]")),
+            };
+
+            if passed {
+                return Ok(GoalVerifyOutcome {
+                    outcome: AgentOutcome {
+                        final_text: outcome.final_text,
+                        steps: all_steps,
+                        messages: transcript,
+                    },
+                    verified: true,
+                    rounds: round,
+                    last_verify_output: output,
+                });
+            }
+
+            if round == rounds_limit {
+                return Ok(GoalVerifyOutcome {
+                    outcome: AgentOutcome {
+                        final_text: outcome.final_text,
+                        steps: all_steps,
+                        messages: transcript,
+                    },
+                    verified: false,
+                    rounds: round,
+                    last_verify_output: output,
+                });
+            }
+
+            transcript.push(Message::user(format!(
+                "Independent verification command `{}` failed on round {round}/{rounds_limit}:\n{output}\n\nPlease fix the remaining issue and finish the task.",
+                cfg.verify_command
+            )));
+        }
+
+        unreachable!("rounds_limit >= 1 guarantees loop returns inside body")
     }
 
     /// Like [`Agent::run`] but streams live step [`AgentEvent`]s as work happens.
