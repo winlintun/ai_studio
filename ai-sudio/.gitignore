@@ -1,0 +1,9 @@
+/target/
+/tauri-desktop/target/
+/frontend/node_modules/
+/frontend/dist/
+/dist-desktop/
+/tauri-desktop/gen/
+*.tsbuildinfo
+*.log
+.DS_Store

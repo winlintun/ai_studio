@@ -1,0 +1,27 @@
+[package]
+name = "ai-studio-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axum HTTP/SSE backend for Desktop & Web UI plus OpenAI-compatible LAN model bridge"
+
+[[bin]]
+name = "ai-studio-server"
+path = "src/main.rs"
+
+[dependencies]
+ai-studio-core = { path = "../core" }
+tokio.workspace = true
+tokio-stream.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+tower.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures-core.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true

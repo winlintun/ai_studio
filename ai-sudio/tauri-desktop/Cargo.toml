@@ -1,0 +1,16 @@
+[package]
+name = "ai-studio-desktop"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Tauri v2 Desktop Shell for AI Studio v2 (requires libwebkit2gtk-4.1-dev on Linux)"
+
+[dependencies]
+ai-studio-core = { path = "../crates/core" }
+ai-studio-server = { path = "../crates/server" }
+axum = "0.8"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

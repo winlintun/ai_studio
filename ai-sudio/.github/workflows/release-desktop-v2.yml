@@ -1,0 +1,56 @@
+name: Release Desktop v2 (Linux CI)
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ai-sudio
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri WebKit/GTK dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libgdk-pixbuf-2.0-dev libpango1.0-dev \
+            libjavascriptcoregtk-4.1-dev libatk1.0-dev libsoup-3.0-dev \
+            libwebkit2gtk-4.1-dev librsvg2-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Format, Clippy & Rust test suite
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      - name: Install frontend packages
+        run: npm --prefix frontend ci
+
+      - name: Build & package Linux Desktop App
+        run: ./build-desktop.sh
+
+      - name: Verify install & upgrade preserve user config/sessions/tasks
+        run: ./scripts/verify-upgrade-preserves-data.sh
+
+      - name: Upload Linux Desktop Release Bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-studio-v2-linux-x64
+          path: ai-sudio/dist-desktop/

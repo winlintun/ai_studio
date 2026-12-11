@@ -1,0 +1,22 @@
+[package]
+name = "ai-studio-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Qwen-Code inspired Rust terminal coding agent (interactive REPL, headless mode, slash commands, approval menu)"
+
+[[bin]]
+name = "ai-studio"
+path = "src/main.rs"
+
+[dependencies]
+ai-studio-core = { path = "../core" }
+ai-studio-server = { path = "../server" }
+tokio.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile.workspace = true
