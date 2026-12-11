@@ -4,7 +4,7 @@ Instructions for any AI coding agent (OpenCode, Claude, Qwen, Antigravity, …) 
 
 ## Project in one paragraph
 
-A lightweight personal **Linux desktop coding agent** (`Rust` + `egui`): it runs a tool-calling agent loop over **your own models** — Ollama, GGUF files via llama.cpp (`lu-llama-server`/`llama-server`), or HuggingFace-downloaded GGUFs — and can share that model to other machines over LAN via an OpenAI-compatible server mode. Architecture inspired by Coder Agents (reference only, no code copied). Docs live in `docs/` (`CHARTER.md`, `PRDs/active/PRD-001-ai-studio-agent.md`); the audit history is in `error.md`.
+A lightweight personal **Linux desktop coding agent** (`Rust` + `egui` + `tokio`): it runs a tool-calling agent loop over **your own models** — Ollama, GGUF via llama.cpp (`lu-llama-server`/`llama-server`), HuggingFace GGUF & `model.safetensors` repos, or OpenAI-compatible endpoints (vLLM/SGLang/LAN peers) — and can share that model over LAN via server mode. Built with a Cordis-inspired reversible Harness Kernel (`src/harness/`), Linux `bwrap`/Docker sandboxes, per-workspace `.ai-studio/profile.toml` overrides, and a full workbench GUI (Files, Git, Wiki, Forge, Canvas, Monitor). Docs live in `docs/` (`CHARTER.md`, `AGENTIC_ARCHITECTURE.md`, `PRDs/active/PRD-001-ai-studio-agent.md`, `PRDs/active/PRD-002-qoder-linux-roadmap.md`); the audit history is in `error.md`.
 
 ## Language & communication (mandatory)
 
@@ -17,7 +17,7 @@ A lightweight personal **Linux desktop coding agent** (`Rust` + `egui`): it runs
 
 ```bash
 cargo run --release          # launch the desktop app
-cargo test                   # full suite (124 tests) — must be green before any commit
+cargo test                   # full suite (152 tests) — must be green before any commit
 cargo clippy --all-targets   # must be 0 warnings
 cargo fmt                    # run before committing; fmt --check must pass
 ```
@@ -25,7 +25,7 @@ cargo fmt                    # run before committing; fmt --check must pass
 ## Workflow rules (iron laws)
 
 1. **TDD (測試驅動開發)**: RED → GREEN → REFACTOR. Write the failing test first, verify it fails, then implement. Never delete/weaken an assertion to make a suite pass. Never leave a `todo!("RED phase…")` in a merged commit.
-2. **Zero-overwrite**: never delete, truncate, or rewrite existing data/history files (`history.jsonl`, `config.toml`, anything under user data dirs). History is append-only by design.
+2. **Zero-overwrite**: never delete, truncate, or rewrite existing data/history files (`history.jsonl`, `config.toml`, anything under user data dirs). History is append-only by design; session branching writes to a new file.
 3. **Small, targeted patches.** Review your diff before committing.
 4. **Commit, never push.** The owner pushes.
 5. **`error.md` is append-only.** When fixing a documented item, append a Fix Log entry with the fixer's name and date; do not rewrite the original audit text above it.
@@ -34,28 +34,40 @@ cargo fmt                    # run before committing; fmt --check must pass
 
 ```
 src/
-  main.rs            entry: config load, tokio runtime thread, server-mode guard, egui window
-  app/mod.rs         egui GUI (chat, settings) + tokio↔UI event bridge
-  config.rs          AppConfig (TOML, atomic+0600 save)
+  main.rs            entry: config + workspace profile load, tokio runtime thread, server guard, egui window
+  app/
+    mod.rs           egui workbench GUI (Tasks, Chat, Files, Git, Wiki, Forge, Canvas, Monitor, Settings, Help)
+    theme.rs         Slate-Obsidian visual theme & card styles
+  config.rs          AppConfig (TOML, atomic+0600 save) + WorkspaceProfile (.ai-studio/profile.toml overrides)
+  harness/           v1.0 Cordis/DeepSeek-Harness inspired plugin kernel
+    kernel.rs        HarnessKernel, reversible Fiber scopes, ServiceRegistry, EventBus, ToolRegistry
+    pipeline.rs      ToolPipeline + middlewares (Policy, SecretRedaction, OutputCap, audit events)
+    seam.rs          ModelBackendSeam (hot-swappable LlmProvider capability seam + BackendDescriptor)
   provider/          LlmProvider trait + clients
-    ollama.rs        /api/chat client
-    openai.rs        /v1/chat/completions client (llama.cpp, LAN peers, our own server)
-    gguf.rs          llama-server child-process launcher (+ wait_ready health poll)
-    hf.rs            HuggingFace GGUF downloader (resume + progress, path-validated)
+    ollama.rs        /api/chat + /api/tags client (NDJSON streaming)
+    openai.rs        /v1/chat/completions + /v1/models client (SSE streaming)
+    gguf.rs          llama-server child-process launcher (+ wait_until_ready, killpg stop)
+    hf.rs            HuggingFace GGUF & single/sharded model.safetensors downloader (resume, HF_TOKEN, path-validated)
   agent/
-    runner.rs        agent loop + AgentEvent live stream (backpressure-safe)
-    tools.rs         sandboxed file tools + bounded `execute` (process-group kill)
-    history.rs       JSONL persistence (lenient load, redaction, 0600, batch append)
-  server/mod.rs      OpenAI-compatible bridge: auth, model validation, SSE, semaphore
-tests/               integration tests per module — all use in-process mock HTTP servers
+    runner.rs        agent loop, AgentMode (Ask/Plan/Agent/Goal), live ToolPipeline hook, @file expansion, token budget
+    tools.rs         sandboxed file tools (O_NOFOLLOW) + bounded `execute` (process-group kill, policy & sandbox)
+    sandbox.rs       Linux ExecutionEnv (Host / Bubblewrap / Docker) + ToolPolicyMatrix
+    history.rs       JSONL persistence (lenient load, redaction, 0600, rotation, zero-overwrite compaction & branching)
+    tasks.rs         TaskStore (atomic 0600 tasks.json, isolated per-task history)
+    workspace.rs     workspace file listing, git diff/commit, stash snapshots
+    knowledge.rs     Repo Wiki, Knowledge Cards & import, persistent project memory, static code security scan
+    automation.rs    AutomationStore (automations.json) + Forge parallel worker runner
+    canvas.rs        Markdown canvas/slides parser, XSS-escaped static HTML site export, self-hosted web fetch, Linux desktop caps
+  server/mod.rs      OpenAI-compatible bridge: auth, model validation, SSE, semaphore, per-IP rate limit
+tests/               integration tests per module — all use in-process mock HTTP servers (152 tests)
 ```
 
 ## Security model — do not weaken
 
-- **File tools** are contained to the workspace root (lexical + per-component symlink-aware resolution, `canon_ancestor_checked`). Do not add a file operation that bypasses `ToolExecutor::resolve`.
-- **`execute` is NOT sandboxed** (documented in README). Keep the hardening: `env_clear()`, minimal `PATH`, `process_group(0)` + `killpg` on timeout, output caps. Do not claim the workspace is a security boundary.
+- **File tools** are contained to the workspace root (lexical + per-component symlink-aware resolution, `canon_ancestor_checked`, `O_NOFOLLOW`). Do not add a file operation that bypasses `ToolExecutor::resolve`.
+- **`execute`:** `Host` mode is NOT a security sandbox (documented in README); keep `env_clear()`, minimal `PATH`, `process_group(0)` + `killpg` on timeout/drop, output caps, and preserve `Bubblewrap` / `Docker` isolation flags + `ToolPolicyMatrix`.
 - **Server mode**: non-loopback binds without an API key must be refused (`bind_allowed`). Keys: constant-time compare, `0600` file perms, masked UI fields.
-- **Secrets never hit disk**: `history::redact_secrets` runs before every persist. If you add a persistence path, route it through `append`/`append_batch`.
+- **Secrets never hit disk**: `history::redact_secrets` runs in `SecretRedactionMiddleware` and before every persist (`append`/`append_batch`).
 - Outputs are capped (`max_output_bytes`, default 64 KiB) with `[truncated]` notices — do not reintroduce unbounded reads.
 
 ## Testing conventions
@@ -63,7 +75,3 @@ tests/               integration tests per module — all use in-process mock HT
 - Every behavioral change ships with a test. GUI-only glue (egui layout code) is the only exception and must still compile clean under `cargo clippy --all-targets`.
 - Mock servers are in-process `axum` instances on ephemeral ports — **never** write tests that need the network, a real model, or multi-second sleeps.
 - Long-lived `cargo test` background runs are dangerous in this repo if a test deadlocks — prefer targeted suites (`--test <name>`) while debugging.
-
-## Current backlog (feature work needs explicit CEO approval)
-
-GGUF/HF GUI wiring, model picker (`/api/tags`), true token streaming (SSE/NDJSON), JSON-protocol tool-call fallback for small models, command allow-list/confirmation gate, cancel/new-chat/multiline GUI input, history rotation, TOCTOU hardening (cap-std), token/context budget, per-IP rate limits.

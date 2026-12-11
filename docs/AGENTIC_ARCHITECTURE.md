@@ -98,3 +98,14 @@ Every feature in `ai-studio-agent` follows a strict engineering loop:
 | **TOCTOU (`O_NOFOLLOW`)** | `檢查與使用時間差競態` | လမ်းကြောင်းစစ်ပြီး ဖိုင်မဖွင့်မီ Symlink အစားထိုးခံရခြင်းမှ ကာကွယ်သော လုံခြုံရေးနည်းလမ်း |
 | **SSE / NDJSON Streaming** | `串流傳輸` | AI အဖြေတစ်ခုလုံး ပြီးသည်အထိ မစောင့်ဘဲ စာလုံးတစ်လုံးချင်းစီ တိုက်ရိုက်ပြသပေးခြင်း |
 | **TDD (Red → Green → Refactor)** | `測試驅動開發` | Fail ဖြစ်မည့် Test အရင်ရေး → Pass ဖြစ်အောင် ကုဒ်ရေး → ကုဒ်ကို သပ်ရပ်အောင် ပြန်ပြင်သော နည်းစနစ် |
+
+---
+
+## 6. v1.0 Rust Harness Kernel (`插件核心與統一工具管線`)
+
+Conceptually inspired by DeepSeek Harness / Cordis (zero code copied), `src/harness/` adds:
+
+- **Reversible `Fiber` Scopes (`src/harness/kernel.rs`):** Every plugin/core fiber registers services, event listeners, and tools into `HarnessKernel`; calling `dispose()` (or dropping the fiber) cleanly reverses all registrations.
+- **Live `ToolPipeline` (`src/harness/pipeline.rs`):** Wired directly inside `Agent` (`src/agent/runner.rs`): `PolicyMiddleware → Dispatch → SecretRedactionMiddleware → OutputCapMiddleware → EventBus`.
+- **`ModelBackendSeam` (`src/harness/seam.rs`):** Thread-safe hot-swappable backend capability seam across Ollama, GGUF (`llama-server`), OpenAI-compat / LAN Server, and HuggingFace `model.safetensors` (`vllm`/`sglang`).
+- **Profile Overrides & Event-Sourced Branching:** Per-workspace `.ai-studio/profile.toml` overrides global `config.toml` without mutating it, and `history::branch_history_until` branches sessions into a new JSONL file with zero overwrite.

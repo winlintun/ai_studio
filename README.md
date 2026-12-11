@@ -1,18 +1,22 @@
 # ai-studio-agent
 
 Lightweight personal **Linux desktop coding agent** (輕量級桌面編碼代理) built with
-Rust + egui. Inspired by the architecture of [Coder Agents](https://coder.com/docs/coder-agents/)
-(reference only — no code copied).
+**Rust + egui + tokio** — local-first, zero cloud SaaS, zero telemetry.
+Conceptually inspired by Coder Agents, Qoder, Hirara, and DeepSeek Harness / Cordis
+(architecture reference only — **zero code copied**).
 
-It runs an agent loop (工具呼叫迴圈) that can read/write/edit files and run shell
-commands inside a sandboxed workspace — using **your own models**:
+It runs a tool-calling agent loop (工具呼叫迴圈) over **your own models** — with
+multi-task management, workspace file & git workbench, persistent project memory,
+Linux `bwrap`/Docker sandboxes, parallel Forge workers, and a reversible Harness Kernel:
 
 | Backend | How |
 |---|---|
-| **Ollama** | talks to the local Ollama API (`http://127.0.0.1:11434`) |
-| **GGUF** | launches llama.cpp server (`lu-llama-server` / `llama-server`) with any `.gguf` file, then uses its OpenAI-compatible API |
-| **HuggingFace** | downloads GGUF files (`https://huggingface.co/{repo}/resolve/main/{file}`) with resume support into an hf-style cache |
-| **LAN server** | built-in **server mode**: serves your model to other machines via an OpenAI-compatible API (`/v1/chat/completions`), optional bearer key |
+| **Ollama** | talks to the local Ollama API (`http://127.0.0.1:11434`, `/api/chat` + `/api/tags`) |
+| **GGUF (local)** | launches llama.cpp (`lu-llama-server` / `llama-server`) with any `.gguf` file and auto-stops on exit |
+| **HuggingFace (GGUF & Safetensors)** | downloads `.gguf` files OR full single/sharded `model.safetensors` repos (`config.json` + `tokenizer*` + `*.safetensors`) with HTTP Range resume, `HF_TOKEN` auth, and `vllm`/`sglang` OpenAI-compat serve hints |
+| **OpenAI-compat / LAN Server** | built-in **server mode** exposes `/v1/chat/completions` + `/v1/models` with SSE streaming, bearer auth, and per-IP rate limiting |
+
+---
 
 ## Run
 
@@ -20,78 +24,85 @@ commands inside a sandboxed workspace — using **your own models**:
 cargo run --release
 ```
 
-First launch defaults to the Ollama backend; open **⚙ Settings** to switch to an
-OpenAI-compatible endpoint (e.g. another machine running server mode:
-`http://192.168.1.20:8080`).
+First launch defaults to the Ollama backend; open **Settings** to switch backends,
+configure Linux execution sandboxes (`Host` / `Bubblewrap` / `Docker`), or download
+GGUF / Safetensors models from HuggingFace.
 
-## Server mode (伺服器模式 — share the model over LAN)
+### Per-Workspace Profile Override (`.ai-studio/profile.toml`)
 
-1. On the machine with the model: **⚙ Settings → Server mode → share model on LAN**,
-   set the bind address (default `0.0.0.0:8080`) and optionally an API key, then Apply
-   and relaunch.
-2. On any other machine: set **Backend = OpenAI-compat**, Base URL =
-   `http://<server-ip>:8080`, model name as configured, and chat. The endpoint is
-   OpenAI-compatible, so other tools (curl, editors) can use it too:
+Drop an optional `.ai-studio/profile.toml` inside any workspace to override global
+`~/.config/ai-studio-agent/config.toml` settings for that project without mutating global config:
+
+```toml
+model = "qwen2.5-coder:14b"
+execution_env = "bubblewrap"
+block_destructive = true
+max_steps = 12
+command_allowlist = ["cargo", "git"]
+```
+
+---
+
+## Key Capabilities (v0.1 → v1.0)
+
+- **Multi-Task & Modes (v0.5):** Isolated per-task JSONL history (`tasks.json`), `Ask` / `Plan` (read-only) / `Agent` / `Goal` modes, `@relative/path` inline file mentions, one-click `Compact` context trimming.
+- **Workbench Drawer (v0.6):** Workspace **Files** viewer (`+ Attach @file`), **Git** diff review + local commit (never auto-pushes) + stash **Snapshots**, live **Monitor** (token budget, services, kernel).
+- **Knowledge, Memory & Security Scan (v0.7):** Local **Repo Wiki** (`.ai-studio/repo-wiki.md`), searchable **Knowledge Cards** + workspace Markdown import, secret-redacted **Persistent Project Memory** (`.ai-studio/memory.md` auto-injected into system prompt), static **Code Security Scan**, and in-app **Help (`?`)**.
+- **Linux Sandboxes, Policy Matrix & Forge (v0.8):** Linux-native `bwrap` (bubblewrap) and `docker` (`--network=none --read-only --cap-drop=ALL --pids-limit=64`) execution environments, per-tool `ToolPolicyMatrix` (including network command blocking), saved local **Automations**, and **Forge** parallel multi-worker orchestration.
+- **Output Canvas, Web Fetch & Desktop (v0.9):** Native Markdown **Canvas** + `---` **Slides** viewer + XSS-escaped static **HTML Site** export, self-hosted zero-API-key **Web Fetch**, and guarded Linux **Computer-Use** capability detection + explicit screenshot capture.
+- **Rust Harness Kernel (v1.0):** Cordis-inspired `HarnessKernel` (`src/harness/`) with reversible `Fiber` scopes, `ServiceRegistry`, `EventBus`, `ToolRegistry` catalog, hot-swappable `ModelBackendSeam`, live `ToolPipeline` middleware (`Policy → Dispatch → Secret Redaction → Output Cap → Audit Events`) wired inside `Agent`, and zero-overwrite event-sourced **Session Branching** (`branch_history_until`).
+
+---
+
+## Server Mode (伺服器模式 — Share Your Model Over LAN)
+
+1. On the host machine: **Settings → LAN server mode → Share model on LAN**, set bind
+   address (default `0.0.0.0:8080`) and an API key, click **Save & apply**, and relaunch.
+2. On any LAN peer: select **OpenAI-compat**, set Base URL `http://<host-ip>:8080`, API key, and model.
 
 ```bash
 curl http://192.168.1.20:8080/v1/chat/completions \
   -H 'content-type: application/json' \
+  -H 'authorization: Bearer <your-key>' \
   -d '{"model":"qwen2.5-coder:7b","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-## Security model (安全模型)
+---
 
-**Honest scope (v0.1):** the *file tools* are sandboxed; `execute` is **NOT**.
+## Security Model (安全模型)
 
-- **File tools** (`read_file` / `write_file` / `edit_file` / `list_dir`) are contained
-  to the configured **workspace root**: `..` escapes, absolute paths, and symlinks —
-  live or dangling — that lead outside the root are all rejected
-  (`PathOutsideRoot`). Files are written atomically (temp + fsync + rename).
-- **`execute` is not sandboxed.** It runs `sh -c` in the workspace root with a
-  30s timeout and kills the whole process group on overrun, but the command can
-  still `cd /`, use the network, or read your home directory. Hardened: the
-  child gets a cleared environment (minimal `PATH`) and outputs are capped.
-  Treat any file the agent reads as untrusted input (prompt injection). If you
-  need a real sandbox, run the app under `bwrap`/`nsjail` yourself; a command
-  allow-list is on the roadmap.
-- **Server mode**: refuses to bind a non-loopback address without an API key;
-  keys are compared in constant time; auth is enforced on every endpoint.
-  HTTP is plaintext — for exposure beyond a trusted LAN, put TLS in front.
-- **Secrets in history**: tool outputs are redacted (tokens, `sk-` keys, Bearer
-  values, PEM private keys) before being written to
-  `~/.local/share/ai-studio-agent/history.jsonl` (chmod 600; config is also
-  600 and written atomically). Live in-memory tool results shown in the GUI
-  are **not** redacted — the agent needs real content to work.
-- No telemetry, no cloud. Config at `~/.config/ai-studio-agent/config.toml`.
+- **File tools** (`read_file` / `write_file` / `edit_file` / `list_dir`) are strictly
+  contained to the workspace root (per-component symlink-aware resolution + `O_NOFOLLOW`
+  TOCTOU hardening + atomic temp/fsync/rename writes).
+- **`execute`:** Defaults to `Host` (`sh -c`, `env_clear()`, minimal `PATH`, process-group
+  `killpg` on timeout/cancel, output caps) — which is **not** a security sandbox on its own.
+  Switch **Execution sandbox** to **Bubblewrap (`bwrap`)** or **Docker** in Settings (or
+  `.ai-studio/profile.toml`) for real namespace/container isolation, and optionally enable
+  `command_allowlist`, `block_destructive`, and `deny_network_commands`.
+- **Server mode:** Refuses non-loopback binds without an API key; constant-time key
+  comparison; per-IP rate limiting; plaintext HTTP (put TLS in front outside trusted LANs).
+- **Secrets & zero-overwrite:** `redact_secrets` runs in both the live `ToolPipeline` and
+  before persisting to `~/.local/share/ai-studio-agent/history.jsonl` (`0600`). History is
+  strictly append-only; session branching writes to a new file.
 
-## Agent tools
+---
 
-`read_file`, `write_file`, `edit_file` (unique-snippet replacement), `list_dir`,
-`execute` — each call appears in the chat as an expandable 🔧 entry. Outputs are
-capped at 64 KiB (in-code constant) with a `[truncated]` notice.
+## Architecture & Docs
+
+- [AGENTS.md](AGENTS.md) — Repo conventions, iron laws, and architecture map
+- [docs/AGENTIC_ARCHITECTURE.md](docs/AGENTIC_ARCHITECTURE.md) — Context engineering, agentic workflows, tools, and Burmese/Traditional Chinese glossary
+- [docs/PRDs/active/PRD-002-qoder-linux-roadmap.md](docs/PRDs/active/PRD-002-qoder-linux-roadmap.md) — Linux v0.5 → v1.0 roadmap & feature mapping
+- [TODO.md](TODO.md) — Milestone checklist
+- [error.md](error.md) — Append-only security & code audit history
+
+---
 
 ## Development
 
 ```bash
-cargo test        # 124 tests — provider clients, streaming, sandbox, safety, agent loop, server, downloader, launcher, config, history, e2e smoke
-cargo clippy      # clean
-cargo fmt         # rustfmt
+cargo test                   # 152 tests — all in-process mock servers (no network/model needed)
+cargo clippy --all-targets   # 0 warnings
+cargo fmt --check            # rustfmt clean
 ```
 
-Every module was built test-first (TDD 紅→綠→重構). Tests use in-process mock
-HTTP servers (axum) — no network or real model needed.
-
-## Status / roadmap
-
-- [x] Ollama + OpenAI-compatible providers
-- [x] Sandboxed tool executor (incl. symlink-escape hardening)
-- [x] Agent loop with live step events (backpressure-safe)
-- [x] Server mode (OpenAI-compatible bridge) + client mode (blank-key-safe auth, SSE tool_calls)
-- [x] HF GGUF downloader (resume + progress)
-- [x] GGUF launcher (llama.cpp server child process)
-- [x] egui chat GUI with tool-call inspector (history restore, no duplicate persistence)
-- [x] GGUF backend GUI wiring (auto-detect `lu-llama-server`/`llama-server`, auto-stop on exit)
-- [x] HF download UI panel (`HF_TOKEN` auth, progress bar, skip-when-cached) + model picker (`/api/tags`, `/v1/models`)
-- [x] Token streaming (Ollama NDJSON + OpenAI SSE + GUI live rendering) & GUI basics (Stop/Cancel, New Chat, tool arguments, multiline input)
-- [x] v0.4 safety & long sessions (command allow-list + destructive-command gate, JSON tool-call fallback, token/context budget, daily history rotation + zero-overwrite compaction, `O_NOFOLLOW` hardening, server per-IP rate limit + typed 400s)
-- [ ] macOS/Windows (out of scope for v0.1)
+Every feature is built test-first (TDD 紅→綠→重構). Linux-only by design.
