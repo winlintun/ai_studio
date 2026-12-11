@@ -82,7 +82,8 @@ fn main() -> eframe::Result<()> {
     // --- Window ------------------------------------------------------------
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 720.0])
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([720.0, 480.0])
             .with_title("ai-studio-agent"),
         ..Default::default()
     };

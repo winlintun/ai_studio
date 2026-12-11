@@ -1,5 +1,7 @@
 //! Desktop GUI (桌面介面) — egui chat + backend settings + live agent steps.
 
+pub mod theme;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -135,6 +137,10 @@ pub struct AgentApp {
     available_models: Vec<String>,
     models_loading: bool,
     models_rx: Option<tokio::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+
+    // UI chrome state.
+    show_settings: bool,
+    theme_applied: bool,
 }
 
 impl AgentApp {
@@ -229,6 +235,8 @@ impl AgentApp {
             available_models: Vec::new(),
             models_loading: false,
             models_rx: None,
+            show_settings: false,
+            theme_applied: false,
             cfg,
             cfg_path,
             history_path,
@@ -927,189 +935,107 @@ impl AgentApp {
     }
 
     fn top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("⚙ Settings (設定)")
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("Backend:");
-                    ui.selectable_value(&mut self.backend_kind, BackendKind::Ollama, "Ollama");
-                    ui.selectable_value(
-                        &mut self.backend_kind,
-                        BackendKind::OpenAiCompat,
-                        "OpenAI-compat (server/LAN)",
-                    );
-                    ui.selectable_value(&mut self.backend_kind, BackendKind::Gguf, "GGUF (local)");
-                });
-                egui::Grid::new("settings-grid").num_columns(2).show(ui, |ui| {
-                    match self.backend_kind {
-                        BackendKind::Ollama => {
-                            ui.label("Base URL:");
-                            ui.text_edit_singleline(&mut self.edit_base_url);
-                            ui.end_row();
-                        }
-                        BackendKind::OpenAiCompat => {
-                            ui.label("Base URL:");
-                            ui.text_edit_singleline(&mut self.edit_base_url);
-                            ui.end_row();
-                            ui.label("API key (optional):");
-                            // S-4: masked input for secrets.
-                            egui::TextEdit::singleline(&mut self.edit_api_key)
-                                .password(true)
-                                .show(ui);
-                            ui.end_row();
-                        }
-                        BackendKind::Gguf => {
-                            ui.label("GGUF file path:");
-                            ui.text_edit_singleline(&mut self.edit_gguf_model_path);
-                            ui.end_row();
-                            ui.label("Server binary (optional):");
-                            egui::TextEdit::singleline(&mut self.edit_gguf_binary)
-                                .hint_text("auto: lu-llama-server → llama-server")
-                                .show(ui);
-                            ui.end_row();
-                            ui.label("Local port:");
-                            ui.text_edit_singleline(&mut self.edit_gguf_port);
-                            ui.end_row();
-                            ui.label("Extra args:");
-                            egui::TextEdit::singleline(&mut self.edit_gguf_extra_args)
-                                .hint_text("e.g. -c 4096 -ngl 35")
-                                .show(ui);
-                            ui.end_row();
-                        }
-                    }
-
-                    ui.label("Model:");
-                    ui.horizontal(|ui| {
-                        if !self.available_models.is_empty() {
-                            let selected = if self.edit_model.is_empty() {
-                                "select model…"
-                            } else {
-                                self.edit_model.as_str()
-                            };
-                            egui::ComboBox::from_id_salt("model-picker")
-                                .selected_text(selected)
-                                .show_ui(ui, |ui| {
-                                    for m in &self.available_models {
-                                        ui.selectable_value(&mut self.edit_model, m.clone(), m);
-                                    }
-                                });
-                        }
-                        ui.text_edit_singleline(&mut self.edit_model);
-                        if ui
-                            .add_enabled(!self.models_loading, egui::Button::new("↻"))
-                            .on_hover_text("Refresh models from active backend")
-                            .clicked()
-                        {
-                            self.refresh_models();
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Workspace root (沙盒根目錄):");
-                    ui.text_edit_singleline(&mut self.edit_root);
-                    ui.end_row();
-                    ui.label("Command safety:");
-                    ui.checkbox(
-                        &mut self.cfg.block_destructive,
-                        "block destructive shell commands",
-                    );
-                    ui.end_row();
-                    ui.label("Command allow-list:");
-                    egui::TextEdit::singleline(&mut self.edit_allowlist)
-                        .hint_text("optional, e.g. cargo, git, ls (blank = any)")
-                        .show(ui);
-                    ui.end_row();
-                    ui.label("Context token budget:");
-                    egui::TextEdit::singleline(&mut self.edit_max_context_tokens)
-                        .hint_text("8192 (0 = unlimited)")
-                        .show(ui);
-                    ui.end_row();
-                    ui.label("Server mode:");
-                    ui.checkbox(&mut self.cfg.server_enabled, "share model on LAN");
-                    ui.end_row();
-                    if self.cfg.server_enabled {
-                        ui.label("Server bind:");
-                        ui.text_edit_singleline(&mut self.cfg.server_bind);
-                        ui.end_row();
-                        ui.label("Server API key:");
-                        egui::TextEdit::singleline(&mut self.edit_server_api_key)
-                            .password(true)
-                            .show(ui);
-                        ui.end_row();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    if ui.button("Apply (套用)").clicked() {
-                        self.apply_settings();
-                    }
-                    if self.gguf_running && ui.button("⏹ Stop GGUF").clicked() {
-                        self.stop_gguf_async();
-                    }
-                });
-
-                ui.separator();
-                egui::CollapsingHeader::new("🤗 HuggingFace GGUF Download (模型下載)")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        egui::Grid::new("hf-grid").num_columns(2).show(ui, |ui| {
-                            ui.label("Repo ID:");
-                            egui::TextEdit::singleline(&mut self.hf_repo)
-                                .hint_text("e.g. Qwen/Qwen2.5-Coder-7B-Instruct-GGUF")
-                                .show(ui);
-                            ui.end_row();
-                            ui.label("GGUF file:");
-                            egui::TextEdit::singleline(&mut self.hf_file)
-                                .hint_text("e.g. qwen2.5-coder-7b-instruct-q4_k_m.gguf")
-                                .show(ui);
-                            ui.end_row();
-                        });
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(!self.hf_downloading, egui::Button::new("⬇ Download"))
-                                .clicked()
-                            {
-                                self.start_hf_download();
-                            }
-                            ui.small(format!(
-                                "cache: {} (uses HF_TOKEN env if set)",
-                                self.hf_cache_dir.display()
-                            ));
-                        });
-                    });
-
-                ui.small(
-                    "Server mode starts on next launch. Client mode: set Base URL to another machine, e.g. http://192.168.1.20:8080",
-                );
-            });
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            let status = if self.busy {
-                "⏳ agent working…"
+            ui.label(
+                egui::RichText::new("ai-studio-agent")
+                    .strong()
+                    .size(15.5)
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.add_space(6.0);
+
+            // Active backend & model pill.
+            let (dot_color, state_label) = if self.busy {
+                (theme::ACCENT, "working")
             } else {
-                "idle"
+                (theme::SUCCESS, "ready")
             };
-            ui.label(format!(
-                "backend: {} | model: {} | {status}",
-                self.provider.name(),
-                self.cfg.model
-            ));
+            theme::badge_frame(theme::BG_ELEVATED, theme::BORDER_SUBTLE).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(egui::RichText::new("●").size(10.0).color(dot_color));
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} / {}",
+                            self.provider.name(),
+                            self.cfg.model
+                        ))
+                        .size(12.5)
+                        .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(state_label)
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
+            });
+
             if let Some(gs) = &self.gguf_status {
-                ui.separator();
-                ui.small(gs.as_str());
+                theme::badge_frame(theme::BG_TOOL, theme::BORDER_SUBTLE).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(gs.as_str())
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
             }
-            if self.gguf_running && ui.small_button("⏹ Stop GGUF").clicked() {
+            if self.gguf_running
+                && ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Stop GGUF")
+                                .size(12.0)
+                                .color(theme::DANGER),
+                        )
+                        .fill(theme::BG_ELEVATED),
+                    )
+                    .clicked()
+            {
                 self.stop_gguf_async();
             }
-            ui.separator();
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("🆕 New Chat").small())
-                .on_hover_text("Clear current chat (history.jsonl stays untouched)")
-                .clicked()
-            {
-                self.new_chat();
-            }
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let settings_btn = if self.show_settings {
+                    egui::Button::new(
+                        egui::RichText::new("Settings")
+                            .size(13.0)
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(theme::ACCENT)
+                } else {
+                    egui::Button::new(
+                        egui::RichText::new("Settings")
+                            .size(13.0)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .fill(theme::BG_ELEVATED)
+                };
+                if ui.add(settings_btn).clicked() {
+                    self.show_settings = !self.show_settings;
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy,
+                        egui::Button::new(
+                            egui::RichText::new("New chat")
+                                .size(13.0)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_ELEVATED),
+                    )
+                    .on_hover_text("Start a fresh conversation (history.jsonl stays untouched)")
+                    .clicked()
+                {
+                    self.new_chat();
+                }
+            });
         });
+
         if let Some(p) = self.hf_progress {
             if self.hf_downloading {
+                ui.add_space(6.0);
                 let frac = p
                     .total
                     .filter(|&t| t > 0)
@@ -1117,102 +1043,582 @@ impl AgentApp {
                     .unwrap_or(0.0);
                 let label = match p.total {
                     Some(t) => format!(
-                        "Downloading HF GGUF: {:.1} / {:.1} MB",
+                        "Downloading GGUF: {:.1} / {:.1} MB",
                         p.downloaded as f64 / 1_048_576.0,
                         t as f64 / 1_048_576.0
                     ),
                     None => format!(
-                        "Downloading HF GGUF: {:.1} MB",
+                        "Downloading GGUF: {:.1} MB",
                         p.downloaded as f64 / 1_048_576.0
                     ),
                 };
-                ui.add(egui::ProgressBar::new(frac).text(label));
+                ui.add(egui::ProgressBar::new(frac).fill(theme::ACCENT).text(label));
             }
         }
+        ui.add_space(2.0);
+    }
+
+    fn settings_drawer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Settings")
+                    .strong()
+                    .size(16.0)
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("Close").clicked() {
+                    self.show_settings = false;
+                }
+            });
+        });
+        ui.separator();
+
+        egui::ScrollArea::vertical()
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+
+                // Section 1: Model & Backend
+                ui.label(
+                    egui::RichText::new("Model & backend")
+                        .strong()
+                        .size(13.5)
+                        .color(theme::ACCENT),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.backend_kind, BackendKind::Ollama, "Ollama");
+                    ui.selectable_value(
+                        &mut self.backend_kind,
+                        BackendKind::OpenAiCompat,
+                        "OpenAI-compat",
+                    );
+                    ui.selectable_value(&mut self.backend_kind, BackendKind::Gguf, "GGUF local");
+                });
+
+                match self.backend_kind {
+                    BackendKind::Ollama => {
+                        ui.label(
+                            egui::RichText::new("Base URL")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_base_url)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    BackendKind::OpenAiCompat => {
+                        ui.label(
+                            egui::RichText::new("Base URL")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_base_url)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label(
+                            egui::RichText::new("API key (optional)")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_api_key)
+                                .password(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                    BackendKind::Gguf => {
+                        ui.label(
+                            egui::RichText::new("GGUF file path")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_gguf_model_path)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.label(
+                            egui::RichText::new("Server binary (blank = auto-detect)")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_gguf_binary)
+                                .hint_text("lu-llama-server / llama-server")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Port")
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.edit_gguf_port)
+                                    .desired_width(80.0),
+                            );
+                        });
+                        ui.label(
+                            egui::RichText::new("Extra CLI args")
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.edit_gguf_extra_args)
+                                .hint_text("-c 4096 -ngl 35")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
+                }
+
+                ui.label(
+                    egui::RichText::new("Model")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                if !self.available_models.is_empty() {
+                    let selected = if self.edit_model.is_empty() {
+                        "Select model…"
+                    } else {
+                        self.edit_model.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("model-picker")
+                        .width(ui.available_width() - 4.0)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for m in &self.available_models {
+                                ui.selectable_value(&mut self.edit_model, m.clone(), m);
+                            }
+                        });
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.edit_model)
+                            .desired_width((ui.available_width() - 74.0).max(100.0)),
+                    );
+                    if ui
+                        .add_enabled(!self.models_loading, egui::Button::new("Refresh"))
+                        .clicked()
+                    {
+                        self.refresh_models();
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                // Section 2: Workspace & Safety
+                ui.label(
+                    egui::RichText::new("Workspace & safety")
+                        .strong()
+                        .size(13.5)
+                        .color(theme::ACCENT),
+                );
+                ui.label(
+                    egui::RichText::new("Workspace root")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.edit_root).desired_width(f32::INFINITY),
+                );
+                ui.checkbox(
+                    &mut self.cfg.block_destructive,
+                    "Block destructive shell commands",
+                );
+                ui.label(
+                    egui::RichText::new("Command allow-list (comma-separated)")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.edit_allowlist)
+                        .hint_text("e.g. cargo, git, ls (blank = any)")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label(
+                    egui::RichText::new("Context token budget (0 = unlimited)")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.edit_max_context_tokens)
+                        .desired_width(120.0),
+                );
+
+                ui.add_space(6.0);
+                ui.separator();
+
+                // Section 3: LAN Server
+                ui.label(
+                    egui::RichText::new("LAN server mode")
+                        .strong()
+                        .size(13.5)
+                        .color(theme::ACCENT),
+                );
+                ui.checkbox(&mut self.cfg.server_enabled, "Share model on LAN");
+                if self.cfg.server_enabled {
+                    ui.label(
+                        egui::RichText::new("Bind address")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cfg.server_bind)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(
+                        egui::RichText::new("Server API key")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.edit_server_api_key)
+                            .password(true)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.label(
+                        egui::RichText::new("Server changes take effect on next launch.")
+                            .size(11.5)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Save & apply")
+                                    .strong()
+                                    .color(egui::Color32::WHITE),
+                            )
+                            .fill(theme::ACCENT),
+                        )
+                        .clicked()
+                    {
+                        self.apply_settings();
+                    }
+                    if self.gguf_running && ui.button("Stop GGUF").clicked() {
+                        self.stop_gguf_async();
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.separator();
+
+                // Section 4: HuggingFace GGUF Download
+                ui.label(
+                    egui::RichText::new("Download GGUF from HuggingFace")
+                        .strong()
+                        .size(13.5)
+                        .color(theme::ACCENT),
+                );
+                ui.label(
+                    egui::RichText::new("Repo ID")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hf_repo)
+                        .hint_text("Qwen/Qwen2.5-Coder-7B-Instruct-GGUF")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.label(
+                    egui::RichText::new("Filename")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hf_file)
+                        .hint_text("qwen2.5-coder-7b-instruct-q4_k_m.gguf")
+                        .desired_width(f32::INFINITY),
+                );
+                if ui
+                    .add_enabled(!self.hf_downloading, egui::Button::new("Download GGUF"))
+                    .clicked()
+                {
+                    self.start_hf_download();
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Cache: {} (uses HF_TOKEN if set)",
+                        self.hf_cache_dir.display()
+                    ))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+            });
     }
 
     fn chat_view(&mut self, ui: &mut egui::Ui) {
+        let mut quick_prompt: Option<&str> = None;
+        let has_conversation = self
+            .chat
+            .iter()
+            .any(|l| matches!(l, ChatLine::User(_) | ChatLine::Assistant(_)));
+
         egui::ScrollArea::vertical()
             .auto_shrink([false; 2])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                for line in &self.chat {
-                    match line {
-                        ChatLine::User(text) => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong("🧑 You:");
-                                // Borrow, don't clone — this runs every frame
-                                // (Round 2 audit 3.2).
-                                ui.label(text.as_str());
-                            });
-                        }
-                        ChatLine::Assistant(text) => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong("🤖 Agent:");
-                                ui.label(text.as_str());
-                            });
-                        }
-                        ChatLine::Tool {
-                            header,
-                            arguments,
-                            result,
-                        } => {
-                            egui::CollapsingHeader::new(header.as_str())
-                                .default_open(result.len() < 400)
-                                .show(ui, |ui| {
-                                    if let Some(args) = arguments {
-                                        ui.small("arguments:");
-                                        ui.label(egui::RichText::new(args.as_str()).monospace());
-                                        ui.separator();
+                let avail = ui.available_width();
+                let col_width = avail.min(780.0);
+                let side_pad = ((avail - col_width) * 0.5).max(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.vertical(|ui| {
+                        ui.set_width(col_width);
+                        ui.add_space(12.0);
+
+                        if !has_conversation {
+                            theme::assistant_card().show(ui, |ui| {
+                                ui.set_width(col_width - 30.0);
+                                ui.label(
+                                    egui::RichText::new("Ready to work in your workspace")
+                                        .strong()
+                                        .size(17.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Workspace: {}   ·   Model: {}",
+                                        self.cfg.workspace_root.display(),
+                                        self.cfg.model
+                                    ))
+                                    .size(12.5)
+                                    .color(theme::TEXT_MUTED),
+                                );
+                                ui.add_space(10.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    for suggestion in [
+                                        "Inspect project structure",
+                                        "Run cargo test",
+                                        "Summarize recent changes",
+                                    ] {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    egui::RichText::new(suggestion)
+                                                        .size(12.5)
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .fill(theme::BG_ELEVATED),
+                                            )
+                                            .clicked()
+                                        {
+                                            quick_prompt = Some(suggestion);
+                                        }
                                     }
-                                    ui.label(egui::RichText::new(result.as_str()).monospace());
                                 });
+                            });
+                            ui.add_space(10.0);
                         }
-                        ChatLine::Status(text) => {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.small(text.as_str());
+
+                        for line in &self.chat {
+                            match line {
+                                ChatLine::User(text) => {
+                                    theme::user_card().show(ui, |ui| {
+                                        ui.set_width(col_width - 30.0);
+                                        ui.label(
+                                            egui::RichText::new("You")
+                                                .strong()
+                                                .size(12.0)
+                                                .color(theme::ACCENT_HOVER),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(text.as_str()).wrap().selectable(true),
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                                ChatLine::Assistant(text) => {
+                                    theme::assistant_card().show(ui, |ui| {
+                                        ui.set_width(col_width - 30.0);
+                                        ui.label(
+                                            egui::RichText::new("Agent")
+                                                .strong()
+                                                .size(12.0)
+                                                .color(theme::SUCCESS),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.add(
+                                            egui::Label::new(text.as_str()).wrap().selectable(true),
+                                        );
+                                    });
+                                    ui.add_space(8.0);
+                                }
+                                ChatLine::Tool {
+                                    header,
+                                    arguments,
+                                    result,
+                                } => {
+                                    theme::tool_card().show(ui, |ui| {
+                                        ui.set_width(col_width - 26.0);
+                                        egui::CollapsingHeader::new(
+                                            egui::RichText::new(header.as_str())
+                                                .size(12.5)
+                                                .color(theme::TEXT_MUTED),
+                                        )
+                                        .default_open(result.len() < 400)
+                                        .show(ui, |ui| {
+                                            if let Some(args) = arguments {
+                                                ui.label(
+                                                    egui::RichText::new("Arguments")
+                                                        .size(11.5)
+                                                        .color(theme::TEXT_MUTED),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(args.as_str())
+                                                            .monospace()
+                                                            .color(theme::TEXT_PRIMARY),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                                ui.separator();
+                                            }
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(result.as_str())
+                                                        .monospace()
+                                                        .color(theme::TEXT_PRIMARY),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                }
+                                ChatLine::Status(text) => {
+                                    let color = if text.starts_with('✖') || text.starts_with('⚠')
+                                    {
+                                        theme::DANGER
+                                    } else if text.starts_with('✅') || text.starts_with('🟢') {
+                                        theme::SUCCESS
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(text.as_str())
+                                                .size(12.0)
+                                                .color(color),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        }
+
+                        if self.busy && self.streaming_idx.is_none() {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new("Thinking…")
+                                        .size(13.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
                             });
                         }
-                    }
-                }
+                        ui.add_space(16.0);
+                    });
+                });
             });
+
+        if let Some(prompt) = quick_prompt {
+            if !self.busy {
+                self.input = prompt.to_string();
+                self.send();
+            }
+        }
     }
 
     fn input_bar(&mut self, ui: &mut egui::Ui) {
+        let avail = ui.available_width();
+        let col_width = avail.min(780.0);
+        let side_pad = ((avail - col_width) * 0.5).max(8.0);
+
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let hint = if self.busy {
-                "agent is working…"
-            } else {
-                "describe a coding task… (Enter to send, Shift+Enter for newline)"
-            };
-            let plain_enter = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-            let output = egui::TextEdit::multiline(&mut self.input)
-                .hint_text(hint)
-                .desired_rows(2)
-                .desired_width((ui.available_width() - 96.0).max(120.0))
-                .show(ui);
-            let mut submit = false;
-            if self.busy {
-                if ui.button("⏹ Stop").clicked() {
-                    self.cancel_run();
-                }
-            } else {
-                if ui.button("Send ➤").clicked() {
-                    submit = true;
-                }
-                if output.response.has_focus() && plain_enter {
-                    // Multiline TextEdit inserted a trailing newline on Enter; strip it before sending.
-                    if self.input.ends_with('\n') {
-                        self.input.pop();
-                    }
-                    submit = true;
-                }
-            }
-            if submit && !self.busy {
-                self.send();
-                ui.ctx().memory_mut(|m| m.request_focus(output.response.id));
-            }
+            ui.add_space(side_pad);
+            ui.vertical(|ui| {
+                ui.set_width(col_width);
+                theme::composer_card().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let hint = if self.busy {
+                            "Agent is working…"
+                        } else {
+                            "Ask ai-studio-agent to read, edit, or run commands…"
+                        };
+                        let plain_enter =
+                            ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
+                        let output = egui::TextEdit::multiline(&mut self.input)
+                            .frame(egui::Frame::NONE)
+                            .hint_text(hint)
+                            .desired_rows(2)
+                            .desired_width((col_width - 110.0).max(120.0))
+                            .show(ui);
+                        let mut submit = false;
+                        if self.busy {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Stop")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(theme::DANGER),
+                                )
+                                .clicked()
+                            {
+                                self.cancel_run();
+                            }
+                        } else {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Send")
+                                            .strong()
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(theme::ACCENT),
+                                )
+                                .clicked()
+                            {
+                                submit = true;
+                            }
+                            if output.response.has_focus() && plain_enter {
+                                if self.input.ends_with('\n') {
+                                    self.input.pop();
+                                }
+                                submit = true;
+                            }
+                        }
+                        if submit && !self.busy {
+                            self.send();
+                            ui.ctx().memory_mut(|m| m.request_focus(output.response.id));
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("Enter to send · Shift+Enter for newline")
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
         });
+        ui.add_space(6.0);
     }
 }
 
@@ -1224,17 +1630,58 @@ impl Drop for AgentApp {
 
 impl eframe::App for AgentApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if !self.theme_applied {
+            theme::apply(ui.ctx());
+            self.theme_applied = true;
+        }
         self.drain_events();
-        if self.busy || self.hf_downloading || self.gguf_rx.is_some() || self.models_rx.is_some() {
-            // Throttled repaint instead of a 100% busy loop (Round 2 3.1):
-            // 20 fps is plenty for streaming tool/download events while local
-            // LLM inference keeps the CPU.
+        if self.streaming_idx.is_some() {
+            // 60 FPS only while live tokens are actively streaming for silky smoothness.
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        } else if self.busy
+            || self.hf_downloading
+            || self.gguf_rx.is_some()
+            || self.models_rx.is_some()
+        {
+            // 20 FPS while waiting on tools/downloads so local inference keeps CPU/GPU.
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
-        egui::Panel::bottom("input").show(ui, |ui| self.input_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| self.chat_view(ui));
+
+        let bar_frame = egui::Frame::new()
+            .fill(theme::BG_SURFACE)
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
+
+        egui::Panel::top("top")
+            .frame(bar_frame)
+            .show(ui, |ui| self.top_bar(ui));
+
+        if self.show_settings {
+            let drawer_frame = egui::Frame::new()
+                .fill(theme::BG_SURFACE)
+                .inner_margin(egui::Margin::same(14))
+                .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
+            egui::Panel::right("settings")
+                .resizable(true)
+                .default_size(340.0)
+                .size_range(280.0..=480.0)
+                .frame(drawer_frame)
+                .show(ui, |ui| self.settings_drawer(ui));
+        }
+
+        let bottom_frame = egui::Frame::new()
+            .fill(theme::BG_CANVAS)
+            .inner_margin(egui::Margin::symmetric(8, 4));
+        egui::Panel::bottom("input")
+            .frame(bottom_frame)
+            .show(ui, |ui| self.input_bar(ui));
+
+        let canvas_frame = egui::Frame::new().fill(theme::BG_CANVAS);
+        egui::CentralPanel::default()
+            .frame(canvas_frame)
+            .show(ui, |ui| self.chat_view(ui));
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
