@@ -1,7 +1,7 @@
-# PRD: ai-studio-agent v0.1.0
+# PRD: ai-studio-agent v0.4.0
 
 - **PRD ID:** PRD-001
-- **Status:** In Progress — Phases 1–5 complete (TDD green), Phase 6 GUI implemented, Phase 7 polish in progress
+- **Status:** Complete — Phases 1–7 + v0.2/v0.3/v0.4/Housekeeping implemented and verified (124 tests green, clippy 0, fmt clean)
 - **Reference:** https://coder.com/docs/coder-agents/ (architecture reference only — no code copied)
 
 ## Summary (摘要)
@@ -20,19 +20,19 @@ Lightweight personal Linux desktop coding-agent app (Rust + egui). Runs an agent
 - [x] Tools: `read_file`, `write_file`, `edit_file`, `list_dir`, `execute`
 - [x] Path containment: all file ops restricted to configured workspace root (allowed_root check)
 - [x] `execute`: shell command in workspace cwd with timeout, output capture; secret redaction in logs
-- [ ] Tests: containment violations rejected; happy-path read/write/edit/list; execute echo test
+- [x] Tests: containment violations rejected; happy-path read/write/edit/list; execute echo test
 
 ### Phase 3: Agent Loop (代理迴圈)
 - [x] Loop: model → tool_calls → execute → results → model, until final answer or max steps
 - [x] Native OpenAI-style tool calling + JSON-protocol fallback for models without native support
 - [x] Conversation history (JSONL persistence in app data dir)
-- [ ] Tests: mock provider drives 2-step tool sequence to completion; max-step cutoff
+- [x] Tests: mock provider drives 2-step tool sequence to completion; max-step cutoff
 
 ### Phase 4: Server Mode (伺服器模式)
 - [x] axum server: `POST /v1/chat/completions` (stream + non-stream), `GET /v1/models`, `GET /health`
 - [x] Binds LAN address per config; API key optional
 - [x] Client mode: connect any OpenAI-compatible endpoint (incl. our server mode)
-- [ ] Tests: request against in-process server returns expected SSE chunks
+- [x] Tests: request against in-process server returns expected SSE chunks
 
 ### Phase 5: Model Management (模型管理)
 - [x] HF GGUF download (`hf-hub` crate, resume support, progress events)
@@ -46,9 +46,9 @@ Lightweight personal Linux desktop coding-agent app (Rust + egui). Runs an agent
 - [x] tokio↔UI bridge via mpsc channel (UI never blocks)
 
 ### Phase 7: Polish & Ship (收尾)
-- [ ] `cargo clippy` + `cargo fmt` clean; full `cargo test` green
-- [ ] README (Burmese + English) with run instructions
-- [ ] v0.1.0 tag ready
+- [x] `cargo clippy` + `cargo fmt` clean; full `cargo test` green (124 tests)
+- [x] README (Burmese + English) with run instructions
+- [x] v0.4.0 release ready (release build verified)
 
 ## Success Metrics (成功指標)
 - `cargo test` 100% pass

@@ -17,7 +17,7 @@ A lightweight personal **Linux desktop coding agent** (`Rust` + `egui`): it runs
 
 ```bash
 cargo run --release          # launch the desktop app
-cargo test                   # full suite (122 tests) — must be green before any commit
+cargo test                   # full suite (124 tests) — must be green before any commit
 cargo clippy --all-targets   # must be 0 warnings
 cargo fmt                    # run before committing; fmt --check must pass
 ```
