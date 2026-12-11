@@ -1,0 +1,13 @@
+//! Harness Kernel (v1.0 — Cordis / DeepSeek-Harness inspired plugin runtime).
+//!
+//! Provides reversible [`Fiber`] plugin scopes, typed [`ServiceRegistry`],
+//! [`EventBus`], [`ToolRegistry`] catalog, and middleware [`ToolPipeline`].
+
+pub mod kernel;
+pub mod pipeline;
+
+pub use kernel::{EventBus, Fiber, HarnessKernel, HarnessSnapshot, ServiceRegistry, ToolRegistry};
+pub use pipeline::{
+    OutputCapMiddleware, PolicyMiddleware, SecretRedactionMiddleware, ToolCallContext,
+    ToolMiddleware, ToolPipeline,
+};

@@ -47,3 +47,10 @@
 |---|---|
 | `browser`, `computer-use` | Optional Linux headless browser (CDP/Playwright) & X11/Wayland automation behind explicit user approval |
 | `canvas`, `sites`, `presentations` | Built-in preview panel for Markdown/HTML/Mermaid diagrams, static site previews, and slide decks |
+
+### v1.0 — Harness Kernel & Middleware Pipeline (DONE — DeepSeek Harness / Cordis Conceptual Reference)
+| Reference Concept | Linux `ai-studio-agent` Design (`src/harness/`) |
+|---|---|
+| `cordis-primer`, `fiber`, `context`, `service`, `registry`, `events` | `HarnessKernel`, `Fiber` (automatic reversible cleanup on dispose/drop), `ServiceRegistry`, `EventBus` |
+| `capability-seams`, `tool-execution-pipeline`, `tool-catalog` | `ToolRegistry`, `ToolPipeline` (`PolicyMiddleware` → Dispatch → `SecretRedactionMiddleware` → `OutputCapMiddleware` → audit events) |
+| `agent-lifecycle`, `persistence-catalog`, `config-catalog` | Live `HarnessSnapshot` wired into the Monitor drawer showing active fibers, tool catalog, execution env, and recent lifecycle events |

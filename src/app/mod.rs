@@ -19,6 +19,7 @@ use crate::agent::tasks::TaskStore;
 use crate::agent::tools::ToolExecutor;
 use crate::agent::workspace::{self, GitReview};
 use crate::config::{AppConfig, Backend};
+use crate::harness::{Fiber, HarnessKernel};
 use crate::provider::gguf::{self, GgufLauncher};
 use crate::provider::hf::{
     detect_safetensors_runner, DownloadProgress, HfDownloader, SafetensorsRepoResult,
@@ -233,6 +234,10 @@ pub struct AgentApp {
     web_fetching: bool,
     web_snapshot: Option<WebPageSnapshot>,
     desktop_caps: LinuxDesktopCapabilities,
+
+    // v1.0 Cordis-inspired Harness Kernel (fibers, tool catalog, event bus).
+    harness: HarnessKernel,
+    _core_fibers: Vec<Fiber>,
 }
 
 impl AgentApp {
@@ -280,6 +285,18 @@ impl AgentApp {
         let automation_store = AutomationStore::load(&automations_path).unwrap_or_default();
         let available_envs = detect_available_envs();
         let desktop_caps = LinuxDesktopCapabilities::detect();
+        let harness = HarnessKernel::new();
+        let mut core_tools_fiber = harness.mount_fiber("core.tools");
+        for spec in ToolExecutor::specs() {
+            core_tools_fiber.register_tool(spec);
+        }
+        let core_policy_fiber = harness.mount_fiber("core.policy");
+        let core_persistence_fiber = harness.mount_fiber("core.persistence");
+        harness.emit(
+            "lifecycle.ready",
+            serde_json::json!({"model": cfg.model, "env": cfg.execution_env.label()}),
+        );
+        let core_fibers = vec![core_tools_fiber, core_policy_fiber, core_persistence_fiber];
 
         // Restore history (Round 1 2.2 + Round 2 2.4/3.3 + Round 3 B-10/P-4):
         // tail read (no full-file parse), whole-run boundary, transcript
@@ -376,6 +393,8 @@ impl AgentApp {
             web_fetching: false,
             web_snapshot: None,
             desktop_caps,
+            harness,
+            _core_fibers: core_fibers,
             cfg,
             cfg_path,
             history_path,
@@ -2891,6 +2910,35 @@ impl AgentApp {
                     "idle"
                 }
             ));
+        });
+
+        ui.add_space(8.0);
+        let snap = self.harness.snapshot();
+        theme::tool_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("Harness kernel (v1.0)")
+                    .strong()
+                    .size(13.0)
+                    .color(theme::ACCENT),
+            );
+            ui.label(format!("Active fibers: {}", snap.active_fibers.join(", ")));
+            ui.label(format!(
+                "Tool catalog ({}): {}",
+                snap.registered_tools.len(),
+                snap.registered_tools.join(", ")
+            ));
+            ui.label(format!("Execution env: {}", self.cfg.execution_env.label()));
+            if !snap.recent_events.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Recent events: {}",
+                        snap.recent_events.join(" → ")
+                    ))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+            }
         });
     }
 
