@@ -1,9 +1,11 @@
+pub mod arena;
 pub mod automation;
 pub mod canvas;
 pub mod history;
 pub mod knowledge;
 pub mod runner;
 pub mod sandbox;
+pub mod skills;
 pub mod tasks;
 pub mod tools;
 pub mod workspace;

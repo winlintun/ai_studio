@@ -530,8 +530,20 @@ impl AgentApp {
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
+            // v2.0 M3: expand built-in or workspace slash skills (`/review`, `/bugfix`, ...).
+            let mut skill_reg = crate::agent::skills::SkillRegistry::with_builtins();
+            let _ = skill_reg.load_workspace_skills(&workspace_root_for_mem);
+            let effective_prompt =
+                if let Some((skill_name, expanded)) = skill_reg.expand_slash_command(&text) {
+                    let _ = tx
+                        .send(AgentEvent::Notice(format!("⚡ Skill /{skill_name} active")))
+                        .await;
+                    expanded
+                } else {
+                    text
+                };
             let (expanded_user, attached, missing) =
-                expand_file_mentions_detailed(&text, &executor).await;
+                expand_file_mentions_detailed(&effective_prompt, &executor).await;
             if !attached.is_empty() {
                 let _ = tx
                     .send(AgentEvent::Notice(format!(
@@ -887,6 +899,20 @@ impl AgentApp {
                             {
                                 let _ = self.task_store.save(&self.tasks_path);
                             }
+                        }
+                        // v2.0 M3: Auto-Memory — distill RULE:/LESSON:/DECISION: notes in background.
+                        if let Some(ChatLine::Assistant(last_reply)) = self.chat.last() {
+                            let reply_clone = last_reply.clone();
+                            let root_clone = self.cfg.workspace_root.clone();
+                            self.rt.spawn(async move {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    let _ = knowledge::extract_and_save_auto_memory(
+                                        &root_clone,
+                                        &reply_clone,
+                                    );
+                                })
+                                .await;
+                            });
                         }
                     }
                     Ok(AgentEvent::Notice(text)) => {

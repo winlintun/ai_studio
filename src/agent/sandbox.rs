@@ -149,6 +149,69 @@ pub enum ToolDecision {
     Deny,
 }
 
+/// Interactive tool approval posture (v2.0 M4: Plan / Ask-Per-Tool / Auto-Edit / YOLO).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Read-only planning: reads allowed, all mutations & shell denied.
+    Plan,
+    /// Prompt before every mutating file tool or shell command.
+    AskPerTool,
+    /// Auto-allow workspace file edits, prompt before shell `execute` (or destructive ops).
+    #[default]
+    AutoEdit,
+    /// Allow all tools without confirmation (still obeys `ToolPolicyMatrix` & sandbox).
+    Yolo,
+}
+
+/// Outcome of evaluating [`ApprovalMode::decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Allow,
+    RequireConfirmation,
+    Deny,
+}
+
+impl ApprovalMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApprovalMode::Plan => "Plan",
+            ApprovalMode::AskPerTool => "Ask",
+            ApprovalMode::AutoEdit => "Auto-Edit",
+            ApprovalMode::Yolo => "YOLO",
+        }
+    }
+
+    pub fn decide(self, tool_name: &str, destructive: bool) -> ApprovalDecision {
+        let is_read_only = matches!(tool_name, "read_file" | "list_dir");
+        let is_file_edit = matches!(tool_name, "write_file" | "edit_file");
+        match self {
+            ApprovalMode::Plan => {
+                if is_read_only {
+                    ApprovalDecision::Allow
+                } else {
+                    ApprovalDecision::Deny
+                }
+            }
+            ApprovalMode::AskPerTool => {
+                if is_read_only {
+                    ApprovalDecision::Allow
+                } else {
+                    ApprovalDecision::RequireConfirmation
+                }
+            }
+            ApprovalMode::AutoEdit => {
+                if is_read_only || (is_file_edit && !destructive) {
+                    ApprovalDecision::Allow
+                } else {
+                    ApprovalDecision::RequireConfirmation
+                }
+            }
+            ApprovalMode::Yolo => ApprovalDecision::Allow,
+        }
+    }
+}
+
 /// Per-tool authorization policy matrix (`security-and-authorization`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

@@ -521,6 +521,31 @@ pub fn load_global_memory(path: &Path) -> String {
     redacted.chars().take(4096).collect()
 }
 
+/// Auto-Memory (v2.0 M3): extract distilled notes prefixed with `RULE:`, `DECISION:`,
+/// `LESSON:`, `REMEMBER:`, or `NOTE:` from completed assistant text, redact secrets,
+/// deduplicate against existing Project Memory, and append new entries (zero-overwrite).
+pub fn extract_and_save_auto_memory(root: &Path, text: &str) -> std::io::Result<usize> {
+    let existing = load_project_memory(root);
+    let mut added = 0usize;
+    for line in text.lines() {
+        let trimmed = line.trim().trim_start_matches(['-', '*', '•']).trim();
+        let upper = trimmed.to_ascii_uppercase();
+        let is_note = ["RULE:", "DECISION:", "LESSON:", "REMEMBER:", "NOTE:"]
+            .iter()
+            .any(|p| upper.starts_with(p));
+        if !is_note || trimmed.len() < 8 {
+            continue;
+        }
+        let safe = redact_secrets(trimmed);
+        if existing.contains(&safe) {
+            continue;
+        }
+        append_project_memory(root, &safe)?;
+        added += 1;
+    }
+    Ok(added)
+}
+
 /// Lightweight local static security scan (`code-security` / `better-harness`).
 /// Checks workspace source files for hardcoded secrets (`sk-`, `ghp_`, `AKIA`, `hf_`,
 /// PEM private keys) and `unsafe {` blocks.
