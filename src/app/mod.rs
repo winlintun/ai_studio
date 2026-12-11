@@ -13,6 +13,7 @@ use crate::agent::runner::{
 };
 use crate::agent::tasks::TaskStore;
 use crate::agent::tools::ToolExecutor;
+use crate::agent::workspace::{self, GitReview};
 use crate::config::{AppConfig, Backend};
 use crate::provider::gguf::{self, GgufLauncher};
 use crate::provider::hf::{DownloadProgress, HfDownloader};
@@ -59,6 +60,28 @@ enum BackendKind {
     Ollama,
     OpenAiCompat,
     Gguf,
+}
+
+/// Which tab is active in the right-hand workbench drawer (v0.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Files,
+    Git,
+    Monitor,
+    Settings,
+}
+
+enum WorkspaceUiEvent {
+    FilesLoaded(Vec<String>),
+    FilePreview {
+        path: String,
+        content: String,
+    },
+    GitLoaded {
+        review: Result<GitReview, String>,
+        snapshots: Vec<String>,
+    },
+    ActionResult(String),
 }
 
 enum GgufUiEvent {
@@ -141,8 +164,8 @@ pub struct AgentApp {
     models_loading: bool,
     models_rx: Option<tokio::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
 
-    // UI chrome & v0.5 task/mode state.
-    show_settings: bool,
+    // UI chrome & v0.5/v0.6 task/mode/drawer state.
+    right_drawer: Option<RightTab>,
     show_tasks: bool,
     theme_applied: bool,
     active_mode: AgentMode,
@@ -150,6 +173,17 @@ pub struct AgentApp {
     tasks_path: PathBuf,
     task_store: TaskStore,
     active_task_id: Option<String>,
+
+    // v0.6 File Viewer + Git Review + Snapshots state.
+    workspace_files: Vec<String>,
+    file_filter: String,
+    selected_file: Option<String>,
+    selected_file_content: String,
+    git_review: Option<Result<GitReview, String>>,
+    git_snapshots: Vec<String>,
+    commit_msg: String,
+    snapshot_label: String,
+    workspace_rx: Option<tokio::sync::mpsc::Receiver<WorkspaceUiEvent>>,
 }
 
 impl AgentApp {
@@ -247,7 +281,7 @@ impl AgentApp {
             available_models: Vec::new(),
             models_loading: false,
             models_rx: None,
-            show_settings: false,
+            right_drawer: None,
             show_tasks: true,
             theme_applied: false,
             active_mode: AgentMode::Agent,
@@ -255,6 +289,15 @@ impl AgentApp {
             tasks_path,
             task_store,
             active_task_id: None,
+            workspace_files: Vec::new(),
+            file_filter: String::new(),
+            selected_file: None,
+            selected_file_content: String::new(),
+            git_review: None,
+            git_snapshots: Vec::new(),
+            commit_msg: String::new(),
+            snapshot_label: String::new(),
+            workspace_rx: None,
             cfg,
             cfg_path,
             history_path,
@@ -742,6 +785,111 @@ impl AgentApp {
         if models_done {
             self.models_rx = None;
         }
+
+        // Drain v0.6 workspace/git events.
+        let mut ws_done = false;
+        if let Some(rx) = &mut self.workspace_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(WorkspaceUiEvent::FilesLoaded(files)) => {
+                        self.workspace_files = files;
+                        ws_done = true;
+                    }
+                    Ok(WorkspaceUiEvent::FilePreview { path, content }) => {
+                        self.selected_file = Some(path);
+                        self.selected_file_content = content;
+                        ws_done = true;
+                    }
+                    Ok(WorkspaceUiEvent::GitLoaded { review, snapshots }) => {
+                        self.git_review = Some(review);
+                        self.git_snapshots = snapshots;
+                        ws_done = true;
+                    }
+                    Ok(WorkspaceUiEvent::ActionResult(msg)) => {
+                        self.chat.push(ChatLine::Status(msg));
+                        ws_done = true;
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        ws_done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if ws_done {
+            self.workspace_rx = None;
+        }
+    }
+
+    fn refresh_workspace_files(&mut self) {
+        let root = self.cfg.workspace_root.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        self.workspace_rx = Some(rx);
+        self.rt.spawn(async move {
+            let files = tokio::task::spawn_blocking(move || {
+                workspace::list_workspace_files(&root, 500).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = tx.send(WorkspaceUiEvent::FilesLoaded(files)).await;
+        });
+    }
+
+    fn preview_workspace_file(&mut self, rel_path: String) {
+        let root = self.cfg.workspace_root.clone();
+        let cap = self.cfg.max_output_bytes.max(1024);
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        self.workspace_rx = Some(rx);
+        self.rt.spawn(async move {
+            let mut exe = ToolExecutor::new(root);
+            exe.max_output_bytes = cap;
+            let content = match exe
+                .execute("read_file", &serde_json::json!({"path": rel_path}))
+                .await
+            {
+                Ok(c) => c,
+                Err(e) => format!("[could not read file: {e}]"),
+            };
+            let _ = tx
+                .send(WorkspaceUiEvent::FilePreview {
+                    path: rel_path,
+                    content,
+                })
+                .await;
+        });
+    }
+
+    fn refresh_git_review(&mut self) {
+        let root = self.cfg.workspace_root.clone();
+        let cap = self.cfg.max_output_bytes.max(1024);
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        self.workspace_rx = Some(rx);
+        self.rt.spawn(async move {
+            let (review, snapshots) = tokio::task::spawn_blocking(move || {
+                let r = workspace::inspect_git(&root, cap);
+                let s = workspace::list_snapshots(&root).unwrap_or_default();
+                (r, s)
+            })
+            .await
+            .unwrap_or_else(|e| (Err(format!("git task failed: {e}")), Vec::new()));
+            let _ = tx
+                .send(WorkspaceUiEvent::GitLoaded { review, snapshots })
+                .await;
+        });
+    }
+
+    fn toggle_right_tab(&mut self, tab: RightTab) {
+        if self.right_drawer == Some(tab) {
+            self.right_drawer = None;
+            return;
+        }
+        self.right_drawer = Some(tab);
+        match tab {
+            RightTab::Files => self.refresh_workspace_files(),
+            RightTab::Git => self.refresh_git_review(),
+            RightTab::Monitor | RightTab::Settings => {}
+        }
     }
 
     fn refresh_models(&mut self) {
@@ -1112,30 +1260,38 @@ impl AgentApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let settings_btn = if self.show_settings {
-                    egui::Button::new(
-                        egui::RichText::new("Settings")
-                            .size(13.0)
-                            .color(egui::Color32::WHITE),
-                    )
-                    .fill(theme::ACCENT)
-                } else {
-                    egui::Button::new(
-                        egui::RichText::new("Settings")
-                            .size(13.0)
-                            .color(theme::TEXT_PRIMARY),
-                    )
-                    .fill(theme::BG_ELEVATED)
-                };
-                if ui.add(settings_btn).clicked() {
-                    self.show_settings = !self.show_settings;
+                for (tab, label) in [
+                    (RightTab::Settings, "Settings"),
+                    (RightTab::Monitor, "Monitor"),
+                    (RightTab::Git, "Git"),
+                    (RightTab::Files, "Files"),
+                ] {
+                    let active = self.right_drawer == Some(tab);
+                    let btn = if active {
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .size(12.5)
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(theme::ACCENT)
+                    } else {
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .size(12.5)
+                                .color(theme::TEXT_PRIMARY),
+                        )
+                        .fill(theme::BG_ELEVATED)
+                    };
+                    if ui.add(btn).clicked() {
+                        self.toggle_right_tab(tab);
+                    }
                 }
                 if ui
                     .add_enabled(
                         !self.busy,
                         egui::Button::new(
                             egui::RichText::new("New chat")
-                                .size(13.0)
+                                .size(12.5)
                                 .color(theme::TEXT_PRIMARY),
                         )
                         .fill(theme::BG_ELEVATED),
@@ -1150,7 +1306,7 @@ impl AgentApp {
                         !self.busy && !self.transcript.is_empty(),
                         egui::Button::new(
                             egui::RichText::new("Compact")
-                                .size(13.0)
+                                .size(12.5)
                                 .color(theme::TEXT_PRIMARY),
                         )
                         .fill(theme::BG_ELEVATED),
@@ -1273,22 +1429,354 @@ impl AgentApp {
         });
     }
 
-    fn settings_drawer(&mut self, ui: &mut egui::Ui) {
+    fn right_workbench_drawer(&mut self, ui: &mut egui::Ui, tab: RightTab) {
         ui.horizontal(|ui| {
+            let title = match tab {
+                RightTab::Files => "Workspace files",
+                RightTab::Git => "Review & commit",
+                RightTab::Monitor => "Task monitor",
+                RightTab::Settings => "Settings",
+            };
             ui.label(
-                egui::RichText::new("Settings")
+                egui::RichText::new(title)
                     .strong()
-                    .size(16.0)
+                    .size(15.5)
                     .color(theme::TEXT_PRIMARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.small_button("Close").clicked() {
-                    self.show_settings = false;
+                    self.right_drawer = None;
                 }
             });
         });
         ui.separator();
 
+        match tab {
+            RightTab::Files => self.files_tab(ui),
+            RightTab::Git => self.git_tab(ui),
+            RightTab::Monitor => self.monitor_tab(ui),
+            RightTab::Settings => self.settings_drawer(ui),
+        }
+    }
+
+    fn files_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.file_filter)
+                    .hint_text("Filter files…")
+                    .desired_width((ui.available_width() - 74.0).max(100.0)),
+            );
+            if ui.button("Refresh").clicked() {
+                self.refresh_workspace_files();
+            }
+        });
+        ui.add_space(6.0);
+
+        let filter = self.file_filter.trim().to_lowercase();
+        let mut to_open: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("files-list")
+            .max_height(240.0)
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                for path in &self.workspace_files {
+                    if !filter.is_empty() && !path.to_lowercase().contains(&filter) {
+                        continue;
+                    }
+                    let selected = self.selected_file.as_deref() == Some(path.as_str());
+                    if ui.selectable_label(selected, path.as_str()).clicked() {
+                        to_open = Some(path.clone());
+                    }
+                }
+            });
+        if let Some(p) = to_open {
+            self.preview_workspace_file(p);
+        }
+
+        if let Some(sel) = self.selected_file.clone() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(sel.as_str())
+                        .strong()
+                        .size(12.0)
+                        .color(theme::ACCENT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("+ Attach @file").clicked() {
+                        if !self.input.is_empty() && !self.input.ends_with(' ') {
+                            self.input.push(' ');
+                        }
+                        self.input.push('@');
+                        self.input.push_str(&sel);
+                    }
+                });
+            });
+            egui::ScrollArea::both()
+                .id_salt("file-preview")
+                .auto_shrink([false; 2])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(self.selected_file_content.as_str())
+                                .monospace()
+                                .size(12.0),
+                        )
+                        .selectable(true),
+                    );
+                });
+        }
+    }
+
+    fn git_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui.button("Refresh").clicked() {
+                self.refresh_git_review();
+            }
+            if let Some(Ok(r)) = &self.git_review {
+                theme::badge_frame(theme::BG_ELEVATED, theme::BORDER_SUBTLE).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("branch: {}", r.branch))
+                            .size(11.5)
+                            .color(theme::ACCENT),
+                    );
+                });
+            }
+        });
+        ui.add_space(6.0);
+
+        match &self.git_review {
+            None => {
+                ui.label(
+                    egui::RichText::new("Loading git status…")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            }
+            Some(Err(e)) => {
+                ui.label(
+                    egui::RichText::new(format!("Git unavailable: {e}"))
+                        .size(12.0)
+                        .color(theme::WARNING),
+                );
+            }
+            Some(Ok(review)) => {
+                ui.label(
+                    egui::RichText::new(format!("Changed files ({})", review.status_lines.len()))
+                        .strong()
+                        .size(12.5),
+                );
+                if review.status_lines.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Working tree clean")
+                            .size(12.0)
+                            .color(theme::SUCCESS),
+                    );
+                } else {
+                    theme::tool_card().show(ui, |ui| {
+                        for line in &review.status_lines {
+                            ui.label(egui::RichText::new(line.as_str()).monospace().size(11.5));
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new("Local commit (never pushes)")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.commit_msg)
+                        .hint_text("feat: describe your change")
+                        .desired_width(f32::INFINITY),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Commit locally").color(egui::Color32::WHITE),
+                        )
+                        .fill(theme::ACCENT),
+                    )
+                    .clicked()
+                {
+                    let root = self.cfg.workspace_root.clone();
+                    let msg = self.commit_msg.clone();
+                    self.commit_msg.clear();
+                    let (tx, rx) = tokio::sync::mpsc::channel(2);
+                    self.workspace_rx = Some(rx);
+                    self.rt.spawn(async move {
+                        let out = tokio::task::spawn_blocking(move || {
+                            workspace::git_commit_all(&root, &msg)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                        let status = match out {
+                            Ok(s) => format!(
+                                "✅ Committed locally: {}",
+                                s.lines().next().unwrap_or("ok")
+                            ),
+                            Err(e) => format!("✖ Commit failed: {e}"),
+                        };
+                        let _ = tx.send(WorkspaceUiEvent::ActionResult(status)).await;
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("App snapshots (local checkpoints)")
+                        .strong()
+                        .size(12.5)
+                        .color(theme::ACCENT),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.snapshot_label)
+                            .hint_text("checkpoint label")
+                            .desired_width((ui.available_width() - 150.0).max(90.0)),
+                    );
+                    if ui.button("Save").clicked() {
+                        let root = self.cfg.workspace_root.clone();
+                        let label = self.snapshot_label.clone();
+                        self.snapshot_label.clear();
+                        let (tx, rx) = tokio::sync::mpsc::channel(2);
+                        self.workspace_rx = Some(rx);
+                        self.rt.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                workspace::create_snapshot(&root, &label)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            let msg = match res {
+                                Ok(s) => format!("✅ Snapshot saved: {}", s.trim()),
+                                Err(e) => format!("✖ Snapshot failed: {e}"),
+                            };
+                            let _ = tx.send(WorkspaceUiEvent::ActionResult(msg)).await;
+                        });
+                    }
+                    if ui.button("Restore").clicked() {
+                        let root = self.cfg.workspace_root.clone();
+                        let (tx, rx) = tokio::sync::mpsc::channel(2);
+                        self.workspace_rx = Some(rx);
+                        self.rt.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                workspace::restore_latest_snapshot(&root)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(e.to_string()));
+                            let msg = match res {
+                                Ok(_) => "✅ Restored latest snapshot".into(),
+                                Err(e) => format!("✖ Restore failed: {e}"),
+                            };
+                            let _ = tx.send(WorkspaceUiEvent::ActionResult(msg)).await;
+                        });
+                    }
+                });
+                if !self.git_snapshots.is_empty() {
+                    for s in self.git_snapshots.iter().take(5) {
+                        ui.label(
+                            egui::RichText::new(s.as_str())
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Diff").strong().size(12.5));
+                egui::ScrollArea::both()
+                    .id_salt("git-diff")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
+                        let diff = if review.diff_text.is_empty() {
+                            "(no unstaged diff)"
+                        } else {
+                            review.diff_text.as_str()
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(diff).monospace().size(11.5))
+                                .selectable(true),
+                        );
+                    });
+            }
+        }
+    }
+
+    fn monitor_tab(&mut self, ui: &mut egui::Ui) {
+        let est_tokens = approximate_tokens(&self.transcript);
+        let budget = self.cfg.max_context_tokens;
+
+        theme::tool_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("Active session")
+                    .strong()
+                    .size(13.0)
+                    .color(theme::ACCENT),
+            );
+            ui.label(format!("Mode: {}", self.active_mode.label()));
+            ui.label(format!(
+                "Agent state: {}",
+                if self.busy { "running" } else { "idle" }
+            ));
+            ui.label(format!("Turns in memory: {}", self.transcript.len()));
+            ui.label(format!("Estimated context: ~{est_tokens} tokens"));
+            if budget > 0 {
+                let frac = (est_tokens as f32 / budget as f32).clamp(0.0, 1.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(if frac > 0.85 {
+                            theme::WARNING
+                        } else {
+                            theme::ACCENT
+                        })
+                        .text(format!("{est_tokens} / {budget} tokens")),
+                );
+            }
+        });
+
+        ui.add_space(8.0);
+        theme::tool_card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("Runtime services")
+                    .strong()
+                    .size(13.0)
+                    .color(theme::ACCENT),
+            );
+            ui.label(format!("Backend: {}", self.provider.name()));
+            ui.label(format!("Model: {}", self.cfg.model));
+            ui.label(format!(
+                "GGUF child: {}",
+                if self.gguf_running {
+                    "running"
+                } else {
+                    "stopped"
+                }
+            ));
+            ui.label(format!(
+                "LAN server: {}",
+                if self.cfg.server_enabled {
+                    &self.cfg.server_bind
+                } else {
+                    "disabled"
+                }
+            ));
+            ui.label(format!(
+                "HF download: {}",
+                if self.hf_downloading {
+                    "in progress"
+                } else {
+                    "idle"
+                }
+            ));
+        });
+    }
+
+    fn settings_drawer(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical()
             .auto_shrink([false; 2])
             .show(ui, |ui| {
@@ -1893,6 +2381,7 @@ impl eframe::App for AgentApp {
             || self.hf_downloading
             || self.gguf_rx.is_some()
             || self.models_rx.is_some()
+            || self.workspace_rx.is_some()
         {
             // 20 FPS while waiting on tools/downloads so local inference keeps CPU/GPU.
             ui.ctx()
@@ -1921,17 +2410,17 @@ impl eframe::App for AgentApp {
                 .show(ui, |ui| self.task_sidebar(ui));
         }
 
-        if self.show_settings {
+        if let Some(tab) = self.right_drawer {
             let drawer_frame = egui::Frame::new()
                 .fill(theme::BG_SURFACE)
                 .inner_margin(egui::Margin::same(14))
                 .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE));
-            egui::Panel::right("settings")
+            egui::Panel::right("workbench-right")
                 .resizable(true)
-                .default_size(340.0)
-                .size_range(280.0..=480.0)
+                .default_size(360.0)
+                .size_range(280.0..=560.0)
                 .frame(drawer_frame)
-                .show(ui, |ui| self.settings_drawer(ui));
+                .show(ui, |ui| self.right_workbench_drawer(ui, tab));
         }
 
         let bottom_frame = egui::Frame::new()

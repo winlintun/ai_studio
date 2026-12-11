@@ -9,7 +9,7 @@
 
 ## Mapping All 29 Qoder Reference Areas to Linux Milestones
 
-### v0.5 — Multi-Task Management, Modes & Context Input (ACTIVE — Implementing Now)
+### v0.5 — Multi-Task Management, Modes & Context Input (DONE)
 | Qoder Reference | Linux `ai-studio-agent` Design |
 |---|---|
 | `new-task`, `task-management` | `TaskStore` (`tasks.json` atomic `0600`) + left sidebar (`+ New task`, switch/manage tasks, isolated per-task history JSONL) |
@@ -18,7 +18,7 @@
 | `context-compaction` | One-click **Compact** action + $O(n)$ `trim_to_budget` summarizing oldest tool outputs |
 | `approval-and-sandbox` | Read-only mode enforcement in `Ask`/`Plan`, destructive-command gate & allow-list |
 
-### v0.6 — Workspace Visibility, Diff Review & Snapshots
+### v0.6 — Workspace Visibility, Diff Review & Snapshots (DONE)
 | Qoder Reference | Linux `ai-studio-agent` Design |
 |---|---|
 | `file-viewer` | Collapsible workspace File Tree + monospace file viewer tab |
