@@ -130,3 +130,28 @@ async fn wait_until_ready_fails_when_child_exits() {
         "expected a child-exited error, got: {err}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_kills_descendant_processes_in_process_group() {
+    // B-7 parity: stopping GgufLauncher must kill the whole process group.
+    let mut launcher = GgufLauncher::new("sh", "fake.gguf", 0);
+    launcher.extra_args.push("-c".into());
+    launcher.extra_args.push("sleep 67 & wait".into());
+
+    launcher.start().await.expect("spawn ok");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    launcher.stop().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let probe = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("ps -eo args | grep -c '[s]leep 67' || true")
+        .output()
+        .unwrap();
+    let count: u32 = String::from_utf8_lossy(&probe.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(1);
+    assert_eq!(count, 0, "stop() must kill descendant `sleep 67`");
+}

@@ -23,16 +23,27 @@ that operate on the workspace root. Use tool calls for anything that needs \
 real files or commands; answer directly for questions. Keep answers concise. \
 After finishing the requested work, reply with a short summary.";
 
-/// Build a provider client from the config backend.
+/// Build a provider client from the config backend (honoring configured timeouts).
 pub fn build_provider(cfg: &AppConfig) -> Arc<dyn LlmProvider> {
+    let connect = std::time::Duration::from_secs(cfg.http_connect_timeout_secs.max(1));
+    let timeout = std::time::Duration::from_secs(cfg.http_timeout_secs.max(1));
     match &cfg.backend {
-        Backend::Ollama { base_url } => Arc::new(OllamaClient::new(base_url.clone())),
-        Backend::OpenAiCompat { base_url, api_key } => {
-            Arc::new(OpenAiCompatClient::new(base_url.clone(), api_key.clone()))
-        }
-        Backend::Gguf { port, .. } => Arc::new(OpenAiCompatClient::new(
+        Backend::Ollama { base_url } => Arc::new(OllamaClient::with_timeouts(
+            base_url.clone(),
+            connect,
+            timeout,
+        )),
+        Backend::OpenAiCompat { base_url, api_key } => Arc::new(OpenAiCompatClient::with_timeouts(
+            base_url.clone(),
+            api_key.clone(),
+            connect,
+            timeout,
+        )),
+        Backend::Gguf { port, .. } => Arc::new(OpenAiCompatClient::with_timeouts(
             format!("http://127.0.0.1:{port}"),
             None,
+            connect,
+            timeout,
         )),
     }
 }
@@ -168,7 +179,8 @@ impl AgentApp {
         // Restore history (Round 1 2.2 + Round 2 2.4/3.3 + Round 3 B-10/P-4):
         // tail read (no full-file parse), whole-run boundary, transcript
         // continuation, collision-free run ids.
-        let mut stored = history::load_tail(&history_path, 200).unwrap_or_default();
+        let mut stored =
+            history::load_tail(&history_path, cfg.history_tail_lines.max(1)).unwrap_or_default();
         // B-10: never start mid-turn — drop leading orphan lines up to the
         // first complete user turn.
         if let Some(first_user) = stored.iter().position(|m| m.role == "user") {
@@ -242,24 +254,36 @@ impl AgentApp {
             let line = match msg.role.as_str() {
                 "user" => ChatLine::User(msg.content.clone()),
                 "assistant" => ChatLine::Assistant(msg.content.clone()),
-                "assistant-tool-call" => ChatLine::Tool {
-                    header: format!(
-                        "🔧 {} (restored call)",
-                        msg.tool_name.clone().unwrap_or_else(|| "tool-call".into())
-                    ),
-                    arguments: None,
-                    result: msg.content.clone(),
-                },
-                "tool" => ChatLine::Tool {
-                    header: format!(
-                        "🔧 {} (restored result)",
-                        msg.tool_name
-                            .clone()
-                            .unwrap_or_else(|| "tool-result".into())
-                    ),
-                    arguments: None,
-                    result: msg.content.clone(),
-                },
+                "assistant-tool-call" => {
+                    let suffix = msg
+                        .step
+                        .map(|s| format!("step {s}"))
+                        .unwrap_or_else(|| "restored call".into());
+                    ChatLine::Tool {
+                        header: format!(
+                            "🔧 {} ({suffix})",
+                            msg.tool_name.clone().unwrap_or_else(|| "tool-call".into())
+                        ),
+                        arguments: None,
+                        result: msg.content.clone(),
+                    }
+                }
+                "tool" => {
+                    let suffix = msg
+                        .step
+                        .map(|s| format!("step {s}"))
+                        .unwrap_or_else(|| "restored result".into());
+                    ChatLine::Tool {
+                        header: format!(
+                            "🔧 {} ({suffix})",
+                            msg.tool_name
+                                .clone()
+                                .unwrap_or_else(|| "tool-result".into())
+                        ),
+                        arguments: None,
+                        result: msg.content.clone(),
+                    }
+                }
                 _ => ChatLine::Status(msg.content.clone()),
             };
             lines.push(line);
@@ -283,6 +307,9 @@ impl AgentApp {
 
         let provider = self.provider.clone();
         let mut executor = ToolExecutor::new(self.cfg.workspace_root.clone());
+        executor.max_output_bytes = self.cfg.max_output_bytes.max(1024);
+        executor.command_timeout =
+            std::time::Duration::from_secs(self.cfg.command_timeout_secs.max(1));
         executor.command_allowlist = self.cfg.command_allowlist.clone();
         executor.block_destructive = self.cfg.block_destructive;
         let model = self.cfg.model.clone();

@@ -67,6 +67,24 @@ pub struct AppConfig {
     pub block_destructive: bool,
     /// Approximate context token budget (0 = unlimited).
     pub max_context_tokens: usize,
+    /// HTTP connect timeout for LLM providers (seconds).
+    pub http_connect_timeout_secs: u64,
+    /// HTTP total request timeout for LLM providers (seconds).
+    pub http_timeout_secs: u64,
+    /// HTTP connect timeout for HuggingFace downloads (seconds).
+    pub hf_connect_timeout_secs: u64,
+    /// Per-poll timeout when waiting for GGUF server `/health` (milliseconds).
+    pub health_poll_timeout_ms: u64,
+    /// Max bytes returned by `read_file` / `list_dir` / `execute`.
+    pub max_output_bytes: usize,
+    /// Timeout for shell commands in `execute` (seconds).
+    pub command_timeout_secs: u64,
+    /// Number of history lines restored at GUI startup.
+    pub history_tail_lines: usize,
+    /// Max concurrent upstream requests in server mode.
+    pub server_max_concurrent: usize,
+    /// Optional per-IP rate limit (requests per 60s) in server mode.
+    pub server_rate_limit_per_min: Option<u32>,
 }
 
 impl Default for AppConfig {
@@ -82,6 +100,15 @@ impl Default for AppConfig {
             command_allowlist: Vec::new(),
             block_destructive: false,
             max_context_tokens: 8192,
+            http_connect_timeout_secs: 5,
+            http_timeout_secs: 600,
+            hf_connect_timeout_secs: 10,
+            health_poll_timeout_ms: 500,
+            max_output_bytes: 64 * 1024,
+            command_timeout_secs: 30,
+            history_tail_lines: 200,
+            server_max_concurrent: 4,
+            server_rate_limit_per_min: Some(60),
         }
     }
 }

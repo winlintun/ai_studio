@@ -97,3 +97,31 @@ fn gguf_backend_defaults_missing_optional_fields() {
         }
     );
 }
+
+#[test]
+fn housekeeping_tunables_have_defaults_and_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let cfg = AppConfig {
+        http_connect_timeout_secs: 7,
+        http_timeout_secs: 300,
+        max_output_bytes: 128 * 1024,
+        command_timeout_secs: 45,
+        history_tail_lines: 500,
+        server_max_concurrent: 8,
+        server_rate_limit_per_min: Some(120),
+        ..AppConfig::default()
+    };
+    cfg.save(&path).expect("save tunables");
+    let loaded = AppConfig::load(&path).expect("load tunables");
+    assert_eq!(loaded, cfg);
+
+    let def = AppConfig::default();
+    assert_eq!(def.http_connect_timeout_secs, 5);
+    assert_eq!(def.http_timeout_secs, 600);
+    assert_eq!(def.max_output_bytes, 64 * 1024);
+    assert_eq!(def.command_timeout_secs, 30);
+    assert_eq!(def.history_tail_lines, 200);
+    assert_eq!(def.server_max_concurrent, 4);
+}

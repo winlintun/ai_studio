@@ -16,6 +16,7 @@ fn append_and_load_roundtrip() {
             content: "hello".into(),
             tool_name: None,
             tool_call_id: None,
+            step: None,
         },
     )
     .unwrap();
@@ -27,6 +28,7 @@ fn append_and_load_roundtrip() {
             content: "file body".into(),
             tool_name: Some("read_file".into()),
             tool_call_id: Some("call_1".into()),
+            step: None,
         },
     )
     .unwrap();
@@ -162,6 +164,7 @@ fn transcript_from_stored_restores_user_and_assistant_turns() {
             content: "hi".into(),
             tool_name: None,
             tool_call_id: None,
+            step: None,
         },
         StoredMessage {
             run_id: 1,
@@ -169,6 +172,7 @@ fn transcript_from_stored_restores_user_and_assistant_turns() {
             content: "{}".into(),
             tool_name: Some("read_file".into()),
             tool_call_id: Some("c1".into()),
+            step: None,
         },
         StoredMessage {
             run_id: 1,
@@ -176,6 +180,7 @@ fn transcript_from_stored_restores_user_and_assistant_turns() {
             content: "body".into(),
             tool_name: Some("read_file".into()),
             tool_call_id: Some("c1".into()),
+            step: None,
         },
         StoredMessage {
             run_id: 1,
@@ -183,6 +188,7 @@ fn transcript_from_stored_restores_user_and_assistant_turns() {
             content: "done".into(),
             tool_name: None,
             tool_call_id: None,
+            step: None,
         },
     ];
     let transcript = ai_studio_agent::agent::history::transcript_from_stored(&stored);
@@ -203,6 +209,7 @@ fn max_run_id_returns_highest_or_zero() {
         content: String::new(),
         tool_name: None,
         tool_call_id: None,
+        step: None,
     };
     let stored = vec![mk(3), mk(7), mk(2)];
     assert_eq!(ai_studio_agent::agent::history::max_run_id(&stored), 7);
@@ -219,6 +226,7 @@ fn append_batch_writes_all_lines_in_one_open() {
         content: c.into(),
         tool_name: None,
         tool_call_id: None,
+        step: None,
     };
     let msgs = vec![mk(1, "a"), mk(1, "b"), mk(2, "c")];
 
@@ -240,6 +248,7 @@ fn malformed_history_line_is_skipped_not_fatal() {
         content: c.into(),
         tool_name: None,
         tool_call_id: None,
+        step: None,
     };
     ai_studio_agent::agent::history::append(&path, &mk("good-1")).unwrap();
     // simulated power loss: truncated JSON line
@@ -276,6 +285,7 @@ fn load_tail_returns_only_last_n_lines() {
             content: format!("line-{i}"),
             tool_name: None,
             tool_call_id: None,
+            step: None,
         };
         ai_studio_agent::agent::history::append(&path, &m).unwrap();
     }
@@ -317,6 +327,7 @@ fn append_redacts_secrets_in_persisted_content() {
         content: "MY_API_TOKEN=super-secret-value-123\nalso sk-abcdef0123456789abcdef here\nAuthorization: Bearer tok_999888777".into(),
         tool_name: None,
         tool_call_id: None,
+        step: None,
     };
     ai_studio_agent::agent::history::append(&path, &m).unwrap();
 
@@ -349,6 +360,7 @@ fn history_file_is_owner_only() {
         content: "hi".into(),
         tool_name: None,
         tool_call_id: None,
+        step: None,
     };
     ai_studio_agent::agent::history::append(&path, &m).unwrap();
     let mode = std::fs::metadata(&path).unwrap().permissions().mode();
@@ -397,6 +409,7 @@ fn rotated_path_formats_daily_file_and_compact_preserves_source() {
             content: format!("turn-{run}"),
             tool_name: None,
             tool_call_id: None,
+            step: None,
         };
         ai_studio_agent::agent::history::append(&src, &m).unwrap();
     }
@@ -480,4 +493,57 @@ fn redact_covers_common_token_families() {
         out.contains("plain text stays"),
         "ordinary text must survive"
     );
+}
+
+#[test]
+fn from_outcome_tail_persists_step_numbers_on_tool_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps.jsonl");
+    let messages = vec![
+        Message::user("do work"),
+        Message::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            }],
+        ),
+        Message::tool_result("c1", "contents-a"),
+        Message::assistant_tool_calls(
+            "",
+            vec![ToolCall {
+                id: "c2".into(),
+                name: "list_dir".into(),
+                arguments: serde_json::json!({"path": "."}),
+            }],
+        ),
+        Message::tool_result("c2", "a.txt"),
+        Message::assistant("done"),
+    ];
+    let lines = ai_studio_agent::agent::history::from_outcome_tail(1, 0, &messages);
+    ai_studio_agent::agent::history::append_batch(&path, &lines).unwrap();
+    let loaded = ai_studio_agent::agent::history::load_all(&path).unwrap();
+
+    let call1 = loaded
+        .iter()
+        .find(|m| m.role == "assistant-tool-call" && m.tool_call_id.as_deref() == Some("c1"))
+        .unwrap();
+    let res1 = loaded
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c1"))
+        .unwrap();
+    let call2 = loaded
+        .iter()
+        .find(|m| m.role == "assistant-tool-call" && m.tool_call_id.as_deref() == Some("c2"))
+        .unwrap();
+    let res2 = loaded
+        .iter()
+        .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("c2"))
+        .unwrap();
+
+    assert_eq!(call1.step, Some(1));
+    assert_eq!(res1.step, Some(1));
+    assert_eq!(call2.step, Some(2));
+    assert_eq!(res2.step, Some(2));
 }

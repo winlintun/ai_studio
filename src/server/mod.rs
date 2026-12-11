@@ -21,6 +21,8 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     /// Optional per-IP fixed-window request quota per 60s (v0.4 item 7).
     pub rate_limit_per_min: Option<u32>,
+    /// Max concurrent upstream completions (0 falls back to 4).
+    pub max_concurrent: usize,
 }
 
 /// S-3: a non-loopback bind requires an API key — refuse to expose the
@@ -46,10 +48,15 @@ struct AppState {
 
 /// Build the server router around a provider backend.
 pub fn router(provider: Arc<dyn LlmProvider>, cfg: ServerConfig) -> Router {
+    let permits = if cfg.max_concurrent == 0 {
+        4
+    } else {
+        cfg.max_concurrent
+    };
     let state = AppState {
         provider,
         cfg,
-        permits: Arc::new(tokio::sync::Semaphore::new(4)),
+        permits: Arc::new(tokio::sync::Semaphore::new(permits)),
         rate_limiter: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
     Router::new()

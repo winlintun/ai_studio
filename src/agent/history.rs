@@ -9,13 +9,16 @@ use serde::{Deserialize, Serialize};
 use crate::provider::Message;
 
 /// One stored line.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StoredMessage {
     pub run_id: u64,
     pub role: String,
     pub content: String,
     pub tool_name: Option<String>,
     pub tool_call_id: Option<String>,
+    /// Original agent step number for tool calls/results (Round 3 B-10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
 }
 
 /// Append one message to the JSONL history file (create if missing).
@@ -131,35 +134,53 @@ pub fn from_outcome_tail(
         return Vec::new();
     }
     let mut out = Vec::new();
-    // B-4: map tool-call id → name from assistant messages so tool result
-    // lines keep their linkage after a restart.
-    let mut tool_names: std::collections::HashMap<String, String> =
+    // B-4 + B-10: map tool-call id → (name, step) from assistant messages so
+    // tool result lines keep both linkage and step index after a restart.
+    let mut tool_meta: std::collections::HashMap<String, (String, usize)> =
         std::collections::HashMap::new();
+    let mut step_counter = 0usize;
     for msg in &messages[input_len..] {
-        for tc in &msg.tool_calls {
-            tool_names.insert(tc.id.clone(), tc.name.clone());
+        if !msg.tool_calls.is_empty() {
+            step_counter += 1;
+            for tc in &msg.tool_calls {
+                tool_meta.insert(tc.id.clone(), (tc.name.clone(), step_counter));
+            }
         }
     }
+    let mut current_step = 0usize;
     for msg in &messages[input_len..] {
         // The system prompt is conversation plumbing, not history.
         if msg.role == Role::System {
             continue;
         }
         if msg.role == Role::Tool {
-            // B-4: persist the tool-call id and resolve the tool name.
+            let meta = msg
+                .tool_call_id
+                .as_ref()
+                .and_then(|id| tool_meta.get(id).cloned());
+            // B-4 + B-10: persist tool_call_id, tool_name, and original step.
             out.push(StoredMessage {
                 run_id,
                 role: "tool".into(),
                 content: msg.content.clone(),
-                tool_name: msg
-                    .tool_call_id
-                    .as_ref()
-                    .and_then(|id| tool_names.get(id).cloned()),
+                tool_name: meta.as_ref().map(|(n, _)| n.clone()),
                 tool_call_id: msg.tool_call_id.clone(),
+                step: meta.map(|(_, s)| s),
             });
             continue;
         }
-        out.extend(from_message(run_id, msg));
+        let step_for_msg = if !msg.tool_calls.is_empty() {
+            current_step += 1;
+            Some(current_step)
+        } else {
+            None
+        };
+        for mut line in from_message(run_id, msg) {
+            if line.role == "assistant-tool-call" {
+                line.step = step_for_msg;
+            }
+            out.push(line);
+        }
     }
     out
 }
@@ -249,6 +270,7 @@ pub fn from_message(run_id: u64, msg: &Message) -> Vec<StoredMessage> {
             content: msg.content.clone(),
             tool_name: None,
             tool_call_id: None,
+            step: None,
         });
     }
     for tc in &msg.tool_calls {
@@ -258,6 +280,7 @@ pub fn from_message(run_id: u64, msg: &Message) -> Vec<StoredMessage> {
             content: tc.arguments.to_string(),
             tool_name: Some(tc.name.clone()),
             tool_call_id: Some(tc.id.clone()),
+            step: None,
         });
     }
     out

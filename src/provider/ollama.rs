@@ -13,11 +13,21 @@ pub struct OllamaClient {
 
 impl OllamaClient {
     pub fn new(base_url: impl Into<String>) -> Self {
-        // Timeouts (Round 2 audit 3.5): 5s to connect, 10 min for long local
-        // generations — a hung server must not freeze the GUI forever.
+        Self::with_timeouts(
+            base_url,
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(600),
+        )
+    }
+
+    pub fn with_timeouts(
+        base_url: impl Into<String>,
+        connect_timeout: std::time::Duration,
+        timeout: std::time::Duration,
+    ) -> Self {
         let http = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(600))
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {

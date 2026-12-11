@@ -72,9 +72,9 @@ right now GGUF + HF exist as tested library code but have no UI.
 
 ## Housekeeping (any release, small)
 
-- [ ] Move hardcoded constants into `AppConfig`: HTTP timeouts (5s/10s/600s), health poll (500ms), output cap (64 KiB), exec timeout (30s), history tail (200), semaphore permits (4)
-- [ ] `GgufLauncher::stop`: kill the process group like `tools.rs::execute` does (B-7 parity)
-- [ ] Persist original step numbers in history (Round 3 B-10 remainder)
+- [x] Move hardcoded constants into `AppConfig`: HTTP timeouts (5s/10s/600s), health poll (500ms), output cap (64 KiB), exec timeout (30s), history tail (200), semaphore permits (4)
+- [x] `GgufLauncher::stop`: kill the process group like `tools.rs::execute` does (B-7 parity)
+- [x] Persist original step numbers in history (Round 3 B-10 remainder)
 - [ ] Consider `cargo-udeps`/`cargo-machete` check in CI habits
 
 ## Parking lot (ideas, no commitment)

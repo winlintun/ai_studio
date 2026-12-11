@@ -108,19 +108,30 @@ impl GgufLauncher {
 
     /// Spawn the server process (does not wait for readiness).
     pub async fn start(&mut self) -> Result<(), GgufError> {
-        let child = tokio::process::Command::new(&self.binary)
-            .args(self.build_args())
+        let mut cmd = tokio::process::Command::new(&self.binary);
+        cmd.args(self.build_args())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // B-7 parity: spawn in its own process group so stop() kills descendants.
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        let child = cmd.spawn()?;
         self.child = Some(child);
         Ok(())
     }
 
-    /// Stop the server process, if running.
+    /// Stop the server process (and its whole process group on Unix), if running.
     pub async fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
+            #[cfg(unix)]
+            if let Some(pid) = child.id() {
+                unsafe {
+                    libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+                }
+            }
             let _ = child.start_kill();
             let _ = child.wait().await;
         }

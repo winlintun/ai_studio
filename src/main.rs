@@ -63,7 +63,8 @@ fn main() -> eframe::Result<()> {
             let scfg = ServerConfig {
                 models: vec![cfg.model.clone()],
                 api_key: cfg.server_api_key.clone(),
-                rate_limit_per_min: Some(60),
+                rate_limit_per_min: cfg.server_rate_limit_per_min,
+                max_concurrent: cfg.server_max_concurrent,
             };
             let bind = cfg.server_bind.clone();
             println!(
