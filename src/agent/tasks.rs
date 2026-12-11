@@ -53,6 +53,8 @@ pub struct TaskEntry {
     pub mode: AgentMode,
     #[serde(default)]
     pub status: TaskStatus,
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
     pub created_unix: u64,
 }
 
@@ -119,6 +121,7 @@ impl TaskStore {
             title: clean_title,
             mode,
             status: TaskStatus::Todo,
+            workspace_root: None,
             created_unix: now.as_secs(),
         };
         self.tasks.push(entry.clone());
@@ -142,6 +145,15 @@ impl TaskStore {
     pub fn set_status(&mut self, id: &str, status: TaskStatus) -> bool {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
             t.status = status;
+            return true;
+        }
+        false
+    }
+
+    /// Associate a workspace directory with a task so switching tasks dynamically loads it.
+    pub fn set_workspace(&mut self, id: &str, root: PathBuf) -> bool {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.workspace_root = Some(root);
             return true;
         }
         false

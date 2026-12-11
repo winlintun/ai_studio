@@ -238,3 +238,80 @@ async fn ollama_chat_stream_emits_tokens_and_done() {
     }
     assert_eq!(tokens, vec!["hel", "lo!"]);
 }
+
+#[tokio::test]
+async fn ollama_retries_without_tools_on_500_and_surfaces_error_body() {
+    use ai_studio_agent::provider::{StreamEvent, ToolSpec};
+    use axum::response::IntoResponse;
+
+    let app = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(|axum::Json(body): axum::Json<serde_json::Value>| async move {
+            if body.get("tools").is_some() {
+                return (
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(json!({"error": "registry.ollama.ai/library/model does not support tools"})),
+                )
+                    .into_response();
+            }
+            if body.get("stream").and_then(|v| v.as_bool()) == Some(true) {
+                let ndjson = "{\"message\":{\"role\":\"assistant\",\"content\":\"fallback ok\"},\"done\":true}\n";
+                return axum::response::Response::builder()
+                    .header("content-type", "application/x-ndjson")
+                    .body(axum::body::Body::from(ndjson))
+                    .unwrap();
+            }
+            axum::Json(json!({
+                "message": {"role": "assistant", "content": "fallback ok"},
+                "done": true
+            }))
+            .into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut req = sample_request();
+    req.tools = vec![ToolSpec {
+        name: "read_file".into(),
+        description: "read".into(),
+        parameters: json!({"type": "object"}),
+    }];
+
+    let client = OllamaClient::new(format!("http://{addr}"));
+    let resp = client.chat(&req).await.expect("chat fallback must succeed");
+    assert_eq!(resp.content, "fallback ok");
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let stream_resp = client
+        .chat_stream(&req, tx)
+        .await
+        .expect("stream fallback must succeed");
+    assert_eq!(stream_resp.content, "fallback ok");
+    let Some(StreamEvent::Token(t)) = rx.recv().await else {
+        panic!("expected streamed token");
+    };
+    assert_eq!(t, "fallback ok");
+
+    // When Ollama genuinely fails (e.g. OOM), the error message must include Ollama's body.
+    let oom_app = axum::Router::new().route(
+        "/api/chat",
+        axum::routing::post(|| async {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(json!({"error": "model requires more system memory (4.8 GiB)"})),
+            )
+        }),
+    );
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l2, oom_app).await.unwrap() });
+
+    let c2 = OllamaClient::new(format!("http://{a2}"));
+    let err = c2.chat(&sample_request()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("more system memory"),
+        "expected Ollama error body, got: {err}"
+    );
+}

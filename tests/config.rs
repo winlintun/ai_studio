@@ -6,7 +6,7 @@ use ai_studio_agent::config::{AppConfig, Backend};
 fn defaults_are_sane() {
     let cfg = AppConfig::default();
     assert!(matches!(cfg.backend, Backend::Ollama { .. }));
-    assert_eq!(cfg.max_steps, 8);
+    assert_eq!(cfg.max_steps, 20);
     assert!(!cfg.server_enabled);
 }
 
@@ -43,7 +43,7 @@ fn partial_config_falls_back_to_defaults() {
 
     let cfg = AppConfig::load(&path).expect("partial config should load");
     assert_eq!(cfg.model, "phi4:14b");
-    assert_eq!(cfg.max_steps, 8, "missing fields use defaults");
+    assert_eq!(cfg.max_steps, 20, "missing fields use defaults");
     assert!(matches!(cfg.backend, Backend::Ollama { .. }));
 }
 

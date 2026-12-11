@@ -107,7 +107,7 @@ impl Default for AppConfig {
             server_enabled: false,
             server_bind: "0.0.0.0:8080".into(),
             server_api_key: None,
-            max_steps: 8,
+            max_steps: 20,
             command_allowlist: Vec::new(),
             block_destructive: false,
             max_context_tokens: 8192,

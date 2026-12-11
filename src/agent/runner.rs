@@ -51,9 +51,11 @@ impl AgentMode {
             AgentMode::Plan => {
                 " Mode: PLAN (read-only). Inspect the workspace and output a concise, ordered implementation plan; do not modify files."
             }
-            AgentMode::Agent => "",
+            AgentMode::Agent => {
+                " Mode: AGENT. Complete the entire task end-to-end using tools; do not stop halfway or only describe a plan."
+            }
             AgentMode::Goal => {
-                " Mode: GOAL-DRIVEN. Plan, implement, run tests via execute, and iterate until all checks pass before giving a final summary."
+                " Mode: GOAL-DRIVEN. Plan, implement all required changes, run tests/checks via execute, fix any failures, and only finish after everything passes."
             }
         }
     }
@@ -467,32 +469,65 @@ pub fn trim_to_budget(messages: &[Message], max_tokens: usize) -> Vec<Message> {
     trimmed
 }
 
+/// Expand `@path/to/file` (also `@[path]`, `@./path`, `(@path)`, trailing `.`,
+/// and `@dir` directory mentions) in a user prompt through the sandboxed [`ToolExecutor`].
+/// Returns `(expanded_prompt, attached_paths, missing_paths)`.
+pub async fn expand_file_mentions_detailed(
+    input: &str,
+    executor: &ToolExecutor,
+) -> (String, Vec<String>, Vec<String>) {
+    let mut attached_blocks = Vec::new();
+    let mut attached_paths = Vec::new();
+    let mut missing_paths = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for token in input.split_whitespace() {
+        let stripped_left = token.trim_start_matches(['(', '[', '"', '\'']);
+        let Some(after_at) = stripped_left.strip_prefix('@') else {
+            continue;
+        };
+        let trimmed_outer = after_at.trim_end_matches(|c: char| {
+            matches!(c, ',' | ';' | ':' | '?' | '!' | ')' | '"' | '\'')
+        });
+        let raw = trimmed_outer
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(trimmed_outer);
+        let cleaned = raw
+            .trim_matches(|c: char| {
+                matches!(c, ',' | ';' | ':' | '?' | '!' | ')' | ']' | '"' | '\'')
+            })
+            .trim_end_matches('.')
+            .trim_start_matches("./");
+        if cleaned.is_empty() || !seen.insert(cleaned.to_string()) {
+            continue;
+        }
+        let args = serde_json::json!({"path": cleaned});
+        if let Ok(content) = executor.execute("read_file", &args).await {
+            attached_blocks.push(format!("\n\n--- @{cleaned} ---\n{content}"));
+            attached_paths.push(cleaned.to_string());
+        } else if let Ok(listing) = executor.execute("list_dir", &args).await {
+            attached_blocks.push(format!("\n\n--- @{cleaned}/ (directory) ---\n{listing}"));
+            attached_paths.push(format!("{cleaned}/"));
+        } else {
+            missing_paths.push(cleaned.to_string());
+        }
+    }
+
+    if attached_blocks.is_empty() {
+        (input.to_string(), attached_paths, missing_paths)
+    } else {
+        let mut out = input.to_string();
+        for block in attached_blocks {
+            out.push_str(&block);
+        }
+        (out, attached_paths, missing_paths)
+    }
+}
+
 /// Expand `@path/to/file` mentions in a user prompt by reading each referenced
 /// file through the sandboxed [`ToolExecutor`] (v0.5 — `conversation-input`).
 /// Escapes outside the workspace or missing files are safely ignored.
 pub async fn expand_file_mentions(input: &str, executor: &ToolExecutor) -> String {
-    let mut attached = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for token in input.split_whitespace() {
-        let Some(raw) = token.strip_prefix('@') else {
-            continue;
-        };
-        let path = raw.trim_matches(|c: char| matches!(c, ',' | ';' | ')' | ']' | '"' | '\''));
-        if path.is_empty() || !seen.insert(path.to_string()) {
-            continue;
-        }
-        let args = serde_json::json!({"path": path});
-        if let Ok(content) = executor.execute("read_file", &args).await {
-            attached.push(format!("\n\n--- @{path} ---\n{content}"));
-        }
-    }
-    if attached.is_empty() {
-        input.to_string()
-    } else {
-        let mut out = input.to_string();
-        for block in attached {
-            out.push_str(&block);
-        }
-        out
-    }
+    expand_file_mentions_detailed(input, executor).await.0
 }

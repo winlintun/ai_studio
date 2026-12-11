@@ -12,7 +12,7 @@ use crate::agent::canvas::{self, CanvasBlock, LinuxDesktopCapabilities, WebPageS
 use crate::agent::history;
 use crate::agent::knowledge::{self, KnowledgeCard, SecurityFinding};
 use crate::agent::runner::{
-    approximate_tokens, expand_file_mentions, trim_to_budget, Agent, AgentEvent, AgentMode,
+    approximate_tokens, expand_file_mentions_detailed, trim_to_budget, Agent, AgentEvent, AgentMode,
 };
 use crate::agent::sandbox::{detect_available_envs, ExecutionEnv, ToolDecision};
 use crate::agent::tasks::TaskStore;
@@ -32,12 +32,11 @@ use crate::provider::openai::OpenAiCompatClient;
 use crate::provider::{LlmProvider, Message, Role};
 
 /// System prompt describing the agent's capabilities and tool protocol.
-pub const SYSTEM_PROMPT: &str = "You are ai-studio-agent, a Linux desktop coding agent. \
-You help with software tasks inside the user's workspace. \
-You have tools available (read_file, write_file, edit_file, list_dir, execute) \
-that operate on the workspace root. Use tool calls for anything that needs \
-real files or commands; answer directly for questions. Keep answers concise. \
-After finishing the requested work, reply with a short summary.";
+pub const SYSTEM_PROMPT: &str = "You are ai-studio-agent, an autonomous Linux desktop coding agent. \
+You help with software tasks inside the user's workspace using tools (list_dir, read_file, write_file, edit_file, execute). \
+IMPORTANT: Complete the entire requested task end-to-end — do NOT stop halfway or only describe what you plan to do. \
+Read the relevant files, apply all required edits, run verification commands/tests when appropriate, and only reply with your final summary after the work is complete. \
+If native tool calling is unavailable on your model, emit a fenced ```json block with {\"name\": \"<tool>\", \"arguments\": {...}} to invoke a tool.";
 
 /// Build a provider client from the config backend (honoring configured timeouts).
 pub fn build_provider(cfg: &AppConfig) -> Arc<dyn LlmProvider> {
@@ -102,6 +101,8 @@ enum WorkspaceUiEvent {
     SecurityScanned(Vec<SecurityFinding>),
     ForgeDone(Vec<ForgeWorkerResult>),
     WebFetched(Result<WebPageSnapshot, String>),
+    WorkspaceDirPicked(PathBuf),
+    GgufFilePicked(PathBuf),
     ActionResult(String),
 }
 
@@ -195,6 +196,8 @@ pub struct AgentApp {
     tasks_path: PathBuf,
     task_store: TaskStore,
     active_task_id: Option<String>,
+    /// Task currently executing in the background (allows viewing other tasks while busy).
+    running_task_id: Option<String>,
 
     // v0.6 File Viewer + Git Review + Snapshots state.
     workspace_files: Vec<String>,
@@ -371,6 +374,7 @@ impl AgentApp {
             tasks_path,
             task_store,
             active_task_id: None,
+            running_task_id: None,
             workspace_files: Vec::new(),
             file_filter: String::new(),
             selected_file: None,
@@ -514,6 +518,7 @@ impl AgentApp {
         let history_path = self.history_path.clone();
         let workspace_root_for_mem = self.cfg.workspace_root.clone();
         let global_mem_path = self.cfg_path.parent().map(|d| d.join("global-memory.md"));
+        self.running_task_id = self.active_task_id.clone();
         if let Some(tid) = self.active_task_id.clone() {
             if self
                 .task_store
@@ -525,7 +530,24 @@ impl AgentApp {
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
-            let expanded_user = expand_file_mentions(&text, &executor).await;
+            let (expanded_user, attached, missing) =
+                expand_file_mentions_detailed(&text, &executor).await;
+            if !attached.is_empty() {
+                let _ = tx
+                    .send(AgentEvent::Notice(format!(
+                        "📎 Attached: {}",
+                        attached.join(", ")
+                    )))
+                    .await;
+            }
+            if !missing.is_empty() {
+                let _ = tx
+                    .send(AgentEvent::Notice(format!(
+                        "⚠ Could not attach @{} (not found inside workspace root)",
+                        missing.join(", @")
+                    )))
+                    .await;
+            }
             let (global_mem, mem) = tokio::task::spawn_blocking(move || {
                 let g = global_mem_path
                     .as_deref()
@@ -661,12 +683,11 @@ impl AgentApp {
     }
 
     fn create_new_task(&mut self) {
-        if self.busy {
-            return;
-        }
         let entry = self
             .task_store
             .create_task("Untitled task", self.active_mode);
+        self.task_store
+            .set_workspace(&entry.id, self.cfg.workspace_root.clone());
         let _ = self.task_store.save(&self.tasks_path);
         self.history_path = self.task_store.history_path_for(&self.data_dir, &entry.id);
         self.active_task_id = Some(entry.id);
@@ -674,15 +695,16 @@ impl AgentApp {
         self.streaming_idx = None;
         self.run_counter = 0;
         self.chat = vec![ChatLine::Status(format!(
-            "Created task in {} mode",
-            self.active_mode.label()
+            "Created task in {} mode (workspace: {})",
+            self.active_mode.label(),
+            self.cfg.workspace_root.display()
         ))];
+        self.refresh_workspace_files();
+        self.refresh_git_review();
+        self.refresh_knowledge();
     }
 
     fn switch_task(&mut self, task_id: &str) {
-        if self.busy {
-            return;
-        }
         let Some(entry) = self
             .task_store
             .tasks
@@ -695,15 +717,84 @@ impl AgentApp {
         self.active_mode = entry.mode;
         self.active_task_id = Some(entry.id.clone());
         self.history_path = self.task_store.history_path_for(&self.data_dir, &entry.id);
+        // Dynamically load the task's workspace directory if present and valid.
+        if let Some(ws) = entry.workspace_root {
+            if ws.is_dir() && ws != self.cfg.workspace_root {
+                self.set_workspace_root(ws);
+            }
+        }
         let mut stored = history::load_tail(&self.history_path, self.cfg.history_tail_lines.max(1))
             .unwrap_or_default();
         if let Some(first_user) = stored.iter().position(|m| m.role == "user") {
             stored.drain(0..first_user);
         }
         self.chat = Self::history_chat_lines(&stored);
+        if self.busy && self.running_task_id.as_deref() != Some(entry.id.as_str()) {
+            self.chat.push(ChatLine::Status(
+                "⏳ Another task is running in the background — click it in Tasks to watch live output."
+                    .into(),
+            ));
+        }
         self.transcript = history::transcript_from_stored(&stored);
         self.run_counter = history::max_run_id(&stored);
         self.streaming_idx = None;
+    }
+
+    /// Dynamically switch the active workspace root, persist it on the active task
+    /// and config, and immediately reload Files, Git, and Wiki.
+    fn set_workspace_root(&mut self, path: PathBuf) {
+        match path.canonicalize() {
+            Ok(canon) if canon.is_dir() => {
+                self.cfg.workspace_root = canon.clone();
+                self.edit_root = canon.display().to_string();
+                if let Some(tid) = self.active_task_id.clone() {
+                    self.task_store.set_workspace(&tid, canon.clone());
+                    let _ = self.task_store.save(&self.tasks_path);
+                }
+                let _ = self.cfg.save(&self.cfg_path);
+                self.selected_file = None;
+                self.selected_file_content.clear();
+                self.chat.push(ChatLine::Status(format!(
+                    "Workspace changed to {}",
+                    canon.display()
+                )));
+                self.refresh_workspace_files();
+                self.refresh_git_review();
+                self.refresh_knowledge();
+            }
+            Ok(p) => {
+                self.chat.push(ChatLine::Status(format!(
+                    "⚠ Not a directory: {}",
+                    p.display()
+                )));
+            }
+            Err(e) => {
+                self.chat.push(ChatLine::Status(format!(
+                    "⚠ Invalid workspace directory {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+    }
+
+    /// Launch a native Linux file/folder chooser (`zenity` or `kdialog`) in the background.
+    fn browse_linux_path(&mut self, directory: bool) {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        self.workspace_rx = Some(rx);
+        self.rt.spawn(async move {
+            let picked = tokio::task::spawn_blocking(move || pick_linux_path_blocking(directory))
+                .await
+                .ok()
+                .flatten();
+            if let Some(path) = picked {
+                let ev = if directory {
+                    WorkspaceUiEvent::WorkspaceDirPicked(path)
+                } else {
+                    WorkspaceUiEvent::GgufFilePicked(path)
+                };
+                let _ = tx.send(ev).await;
+            }
+        });
     }
 
     fn compact_context(&mut self) {
@@ -720,28 +811,33 @@ impl AgentApp {
     }
 
     fn drain_events(&mut self) {
+        let viewing_running = self.active_task_id == self.running_task_id;
         if let Some(rx) = &mut self.pending {
             loop {
                 match rx.try_recv() {
                     Ok(AgentEvent::Token(delta)) => {
-                        if let Some(idx) = self.streaming_idx {
-                            if let Some(ChatLine::Assistant(buf)) = self.chat.get_mut(idx) {
-                                buf.push_str(&delta);
+                        if viewing_running {
+                            if let Some(idx) = self.streaming_idx {
+                                if let Some(ChatLine::Assistant(buf)) = self.chat.get_mut(idx) {
+                                    buf.push_str(&delta);
+                                } else {
+                                    self.streaming_idx = Some(self.chat.len());
+                                    self.chat.push(ChatLine::Assistant(delta));
+                                }
                             } else {
                                 self.streaming_idx = Some(self.chat.len());
                                 self.chat.push(ChatLine::Assistant(delta));
                             }
-                        } else {
-                            self.streaming_idx = Some(self.chat.len());
-                            self.chat.push(ChatLine::Assistant(delta));
                         }
                     }
                     Ok(AgentEvent::StepStarted {
                         step, tool_name, ..
                     }) => {
-                        self.streaming_idx = None;
-                        self.chat
-                            .push(ChatLine::Status(format!("▶ step {step}: {tool_name} …")));
+                        if viewing_running {
+                            self.streaming_idx = None;
+                            self.chat
+                                .push(ChatLine::Status(format!("▶ step {step}: {tool_name} …")));
+                        }
                     }
                     Ok(AgentEvent::StepDone {
                         step,
@@ -749,35 +845,42 @@ impl AgentApp {
                         arguments,
                         result,
                     }) => {
-                        let args_str = serde_json::to_string_pretty(&arguments).ok();
-                        self.chat.push(ChatLine::Tool {
-                            // P-5: header built once, not per frame.
-                            header: format!("🔧 {tool_name} (step {step})"),
-                            arguments: args_str,
-                            result,
-                        });
+                        if viewing_running {
+                            let args_str = serde_json::to_string_pretty(&arguments).ok();
+                            self.chat.push(ChatLine::Tool {
+                                // P-5: header built once, not per frame.
+                                header: format!("🔧 {tool_name} (step {step})"),
+                                arguments: args_str,
+                                result,
+                            });
+                        }
                     }
                     Ok(AgentEvent::Finished {
                         final_text,
                         messages,
                     }) => {
-                        // Keep the conversation (minus the system prompt) for the next turn.
-                        self.transcript = messages
-                            .into_iter()
-                            .filter(|m| m.role != Role::System)
-                            .collect();
-                        if let Some(idx) = self.streaming_idx.take() {
-                            if let Some(ChatLine::Assistant(buf)) = self.chat.get_mut(idx) {
-                                *buf = final_text;
+                        if viewing_running {
+                            // Keep the conversation (minus the system prompt) for the next turn.
+                            self.transcript = messages
+                                .into_iter()
+                                .filter(|m| m.role != Role::System)
+                                .collect();
+                            if let Some(idx) = self.streaming_idx.take() {
+                                if let Some(ChatLine::Assistant(buf)) = self.chat.get_mut(idx) {
+                                    *buf = final_text;
+                                } else {
+                                    self.chat.push(ChatLine::Assistant(final_text));
+                                }
                             } else {
                                 self.chat.push(ChatLine::Assistant(final_text));
                             }
                         } else {
-                            self.chat.push(ChatLine::Assistant(final_text));
+                            self.chat
+                                .push(ChatLine::Status("✓ Background task finished.".into()));
                         }
                         self.abort_handle = None;
                         self.busy = false;
-                        if let Some(tid) = self.active_task_id.clone() {
+                        if let Some(tid) = self.running_task_id.take() {
                             if self
                                 .task_store
                                 .set_status(&tid, crate::agent::tasks::TaskStatus::Done)
@@ -787,19 +890,27 @@ impl AgentApp {
                         }
                     }
                     Ok(AgentEvent::Notice(text)) => {
-                        self.chat.push(ChatLine::Status(text));
+                        if viewing_running {
+                            self.chat.push(ChatLine::Status(text));
+                        }
                     }
                     Ok(AgentEvent::Failed { error }) => {
-                        // B-6: roll back the failed turn's user message so a
-                        // retry does not duplicate it.
-                        if self.transcript.last().is_some_and(|m| m.role == Role::User) {
-                            self.transcript.pop();
+                        if viewing_running {
+                            // B-6: roll back the failed turn's user message so a
+                            // retry does not duplicate it.
+                            if self.transcript.last().is_some_and(|m| m.role == Role::User) {
+                                self.transcript.pop();
+                            }
+                            self.chat.push(ChatLine::Status(format!("✖ {error}")));
+                        } else {
+                            self.chat.push(ChatLine::Status(format!(
+                                "✖ Background task failed: {error}"
+                            )));
                         }
                         self.streaming_idx = None;
                         self.abort_handle = None;
-                        self.chat.push(ChatLine::Status(format!("✖ {error}")));
                         self.busy = false;
-                        if let Some(tid) = self.active_task_id.clone() {
+                        if let Some(tid) = self.running_task_id.take() {
                             if self
                                 .task_store
                                 .set_status(&tid, crate::agent::tasks::TaskStatus::Failed)
@@ -967,6 +1078,7 @@ impl AgentApp {
 
         // Drain v0.6 workspace/git events.
         let mut ws_done = false;
+        let mut picked_ws_dir: Option<PathBuf> = None;
         if let Some(rx) = &mut self.workspace_rx {
             loop {
                 match rx.try_recv() {
@@ -1022,6 +1134,14 @@ impl AgentApp {
                         }
                         ws_done = true;
                     }
+                    Ok(WorkspaceUiEvent::WorkspaceDirPicked(path)) => {
+                        picked_ws_dir = Some(path);
+                        ws_done = true;
+                    }
+                    Ok(WorkspaceUiEvent::GgufFilePicked(path)) => {
+                        self.edit_gguf_model_path = path.display().to_string();
+                        ws_done = true;
+                    }
                     Ok(WorkspaceUiEvent::ActionResult(msg)) => {
                         self.chat.push(ChatLine::Status(msg));
                         ws_done = true;
@@ -1036,6 +1156,9 @@ impl AgentApp {
         }
         if ws_done {
             self.workspace_rx = None;
+        }
+        if let Some(path) = picked_ws_dir {
+            self.set_workspace_root(path);
         }
     }
 
@@ -1768,7 +1891,7 @@ impl AgentApp {
                                     })
                                     .response
                                     .interact(egui::Sense::click());
-                                if resp.clicked() && !self.busy {
+                                if resp.clicked() {
                                     clicked_id = Some(task.id.clone());
                                 }
                             });
@@ -2692,6 +2815,26 @@ impl AgentApp {
     }
 
     fn files_tab(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Workspace directory")
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+        );
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.edit_root)
+                    .hint_text("/path/to/workspace")
+                    .desired_width((ui.available_width() - 126.0).max(80.0)),
+            );
+            if ui.button("Load").clicked() {
+                let p = PathBuf::from(self.edit_root.trim());
+                self.set_workspace_root(p);
+            }
+            if ui.button("Browse…").clicked() {
+                self.browse_linux_path(true);
+            }
+        });
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.file_filter)
@@ -3123,10 +3266,15 @@ impl AgentApp {
                                 .size(12.0)
                                 .color(theme::TEXT_MUTED),
                         );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.edit_gguf_model_path)
-                                .desired_width(f32::INFINITY),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.edit_gguf_model_path)
+                                    .desired_width((ui.available_width() - 78.0).max(100.0)),
+                            );
+                            if ui.button("Browse…").clicked() {
+                                self.browse_linux_path(false);
+                            }
+                        });
                         ui.label(
                             egui::RichText::new("Server binary (blank = auto-detect)")
                                 .size(12.0)
@@ -3842,4 +3990,48 @@ impl eframe::App for AgentApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.stop_gguf_sync();
     }
+}
+
+/// Open a native Linux directory or `.gguf` file chooser via `zenity` or `kdialog`.
+fn pick_linux_path_blocking(directory: bool) -> Option<PathBuf> {
+    let candidates: &[(&str, &[&str])] = if directory {
+        &[
+            (
+                "zenity",
+                &[
+                    "--file-selection",
+                    "--directory",
+                    "--title=Select Workspace Directory",
+                ],
+            ),
+            ("kdialog", &["--getexistingdirectory", "."]),
+        ]
+    } else {
+        &[
+            (
+                "zenity",
+                &[
+                    "--file-selection",
+                    "--title=Select GGUF Model File",
+                    "--file-filter=GGUF models (*.gguf) | *.gguf",
+                    "--file-filter=All files | *",
+                ],
+            ),
+            ("kdialog", &["--getopenfilename", ".", "*.gguf"]),
+        ]
+    };
+
+    for (prog, args) in candidates {
+        if let Ok(out) = std::process::Command::new(prog).args(*args).output() {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    return Some(PathBuf::from(s));
+                }
+            }
+            // User cancelled the dialog (exit code 1) — don't pop up a second dialog.
+            return None;
+        }
+    }
+    None
 }

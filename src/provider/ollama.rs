@@ -103,7 +103,7 @@ fn parse_tool_calls(msg: &Value) -> Vec<ToolCall> {
     out
 }
 
-fn build_body(req: &ChatRequest, stream: bool) -> Value {
+fn build_body(req: &ChatRequest, stream: bool, include_tools: bool) -> Value {
     let mut body = json!({
         "model": req.model,
         "messages": encode_messages(&req.messages),
@@ -127,10 +127,73 @@ fn build_body(req: &ChatRequest, stream: bool) -> Value {
     if options.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
         body["options"] = options;
     }
-    if let Some(tools) = encode_tools(req) {
-        body["tools"] = Value::Array(tools);
+    if include_tools {
+        if let Some(tools) = encode_tools(req) {
+            body["tools"] = Value::Array(tools);
+        }
     }
     body
+}
+
+impl OllamaClient {
+    /// Post to `/api/chat`; if native `tools` causes Ollama HTTP 400/500 (common for
+    /// models that don't support native function calling), automatically retry once
+    /// without `tools` so JSON-protocol fallback can run, and always surface Ollama's
+    /// actual `{"error": ...}` body on failure.
+    async fn post_chat_with_fallback(
+        &self,
+        req: &ChatRequest,
+        stream: bool,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
+        let body = build_body(req, stream, true);
+        let resp = self.http.post(&url).json(&body).send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+
+        let err_text = resp.text().await.unwrap_or_default();
+        let detail = serde_json::from_str::<Value>(&err_text)
+            .ok()
+            .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| err_text.trim().to_string());
+
+        // Retry once without `tools` when the model rejects tool calling (400/500).
+        if !req.tools.is_empty()
+            && (status == reqwest::StatusCode::BAD_REQUEST
+                || status == reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+        {
+            let fallback_body = build_body(req, stream, false);
+            let retry_resp = self.http.post(&url).json(&fallback_body).send().await?;
+            if retry_resp.status().is_success() {
+                return Ok(retry_resp);
+            }
+            let retry_status = retry_resp.status();
+            let retry_text = retry_resp.text().await.unwrap_or_default();
+            let retry_detail = serde_json::from_str::<Value>(&retry_text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(String::from))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| retry_text.trim().to_string());
+            return Err(ProviderError::BadResponse(format!(
+                "Ollama HTTP {}: {}",
+                retry_status.as_u16(),
+                if retry_detail.is_empty() {
+                    detail
+                } else {
+                    retry_detail
+                }
+            )));
+        }
+
+        Err(ProviderError::BadResponse(format!(
+            "Ollama HTTP {}: {}",
+            status.as_u16(),
+            detail
+        )))
+    }
 }
 
 #[async_trait::async_trait]
@@ -140,15 +203,7 @@ impl LlmProvider for OllamaClient {
     }
 
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
-        let body = build_body(req, false);
-        let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
-        let resp = self
-            .http
-            .post(url)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?;
+        let resp = self.post_chat_with_fallback(req, false).await?;
         let v: Value = resp.json().await?;
 
         let msg = v
@@ -169,15 +224,7 @@ impl LlmProvider for OllamaClient {
         req: &ChatRequest,
         events: tokio::sync::mpsc::Sender<StreamEvent>,
     ) -> Result<ChatResponse, ProviderError> {
-        let body = build_body(req, true);
-        let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
-        let mut resp = self
-            .http
-            .post(url)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?;
+        let mut resp = self.post_chat_with_fallback(req, true).await?;
 
         let mut content = String::new();
         let mut tool_calls = Vec::new();

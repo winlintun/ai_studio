@@ -464,3 +464,24 @@ async fn expand_file_mentions_injects_workspace_files_and_blocks_escapes() {
     assert!(expanded.contains("fn main() {}"));
     assert!(!expanded.contains("root:x:"));
 }
+
+#[tokio::test]
+async fn expand_file_mentions_detailed_handles_brackets_dots_dirs_and_missing() {
+    use ai_studio_agent::agent::runner::expand_file_mentions_detailed;
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/app.rs"), "pub fn run() {}\n").unwrap();
+    let exe = ToolExecutor::new(dir.path());
+
+    let (expanded, attached, missing) = expand_file_mentions_detailed(
+        "Fix @[src/app.rs], inspect @./src. and check @missing.txt?",
+        &exe,
+    )
+    .await;
+    assert!(expanded.contains("pub fn run() {}"));
+    assert!(expanded.contains("app.rs"));
+    assert!(attached.contains(&"src/app.rs".to_string()));
+    assert!(attached.contains(&"src/".to_string()));
+    assert_eq!(missing, vec!["missing.txt".to_string()]);
+}
