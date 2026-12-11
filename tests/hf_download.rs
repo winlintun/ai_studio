@@ -190,3 +190,74 @@ async fn download_rejects_traversal_repo() {
         "got {err}"
     );
 }
+
+// ---- v0.2: HF_TOKEN auth + skip-when-cached --------------------------------
+
+#[tokio::test]
+async fn download_forwards_hf_token_as_bearer_header() {
+    use axum::http::StatusCode;
+    use std::sync::Mutex;
+
+    let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap = captured_auth.clone();
+    let app = axum::Router::new().route(
+        "/gated/repo/resolve/main/model.gguf",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let cap = cap.clone();
+            async move {
+                let auth = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                *cap.lock().unwrap() = auth.clone();
+                if auth.as_deref() == Some("Bearer hf_test_secret_123") {
+                    (StatusCode::OK, "gguf-bytes").into_response()
+                } else {
+                    (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
+                }
+            }
+        }),
+    );
+    use axum::response::IntoResponse;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let dl = HfDownloader::new(dir.path().to_path_buf())
+        .with_base_url(format!("http://{addr}"))
+        .with_token(Some("hf_test_secret_123".into()));
+
+    let (tx, _rx) = mpsc::channel(8);
+    let path = dl
+        .download("gated/repo", "model.gguf", tx)
+        .await
+        .expect("authorized download must succeed");
+    assert_eq!(std::fs::read(&path).unwrap(), b"gguf-bytes");
+    assert_eq!(
+        captured_auth.lock().unwrap().as_deref(),
+        Some("Bearer hf_test_secret_123")
+    );
+}
+
+#[tokio::test]
+async fn download_if_missing_skips_when_already_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    // Point base_url to an unreachable port so any network call would fail.
+    let dl = HfDownloader::new(dir.path().to_path_buf()).with_base_url("http://127.0.0.1:1");
+    let target = dl.target_path("org/repo", "cached.gguf");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"already-here").unwrap();
+
+    let (tx, mut rx) = mpsc::channel(8);
+    let (path, skipped) = dl
+        .download_if_missing("org/repo", "cached.gguf", tx)
+        .await
+        .expect("cached file must skip network");
+    assert!(skipped, "must report skipped=true");
+    assert_eq!(path, target);
+    let prog = rx.recv().await.expect("progress notice emitted");
+    assert_eq!(prog.downloaded, 12);
+    assert_eq!(prog.total, Some(12));
+}

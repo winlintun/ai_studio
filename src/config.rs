@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+fn default_gguf_port() -> u16 {
+    8081
+}
+
 /// LLM backend selection + connection settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -17,6 +21,17 @@ pub enum Backend {
     OpenAiCompat {
         base_url: String,
         api_key: Option<String>,
+    },
+    /// Local GGUF model served via external `lu-llama-server` / `llama-server`.
+    Gguf {
+        model_path: PathBuf,
+        /// Optional explicit server binary path; `None` auto-detects on `PATH`.
+        #[serde(default)]
+        binary: Option<String>,
+        #[serde(default = "default_gguf_port")]
+        port: u16,
+        #[serde(default)]
+        extra_args: Vec<String>,
     },
 }
 

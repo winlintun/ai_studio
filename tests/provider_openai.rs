@@ -199,3 +199,41 @@ async fn openai_fallback_tool_call_ids_are_globally_unique() {
         "fallback ids must be globally unique"
     );
 }
+
+// ---- v0.2: Model picker (GET /v1/models) -----------------------------------
+
+#[tokio::test]
+async fn openai_list_models_parses_v1_models_with_auth() {
+    let captured_auth: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let cap = captured_auth.clone();
+    let app = axum::Router::new().route(
+        "/v1/models",
+        axum::routing::get(move |headers: axum::http::HeaderMap| {
+            let cap = cap.clone();
+            async move {
+                *cap.lock().unwrap() = headers
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from);
+                axum::Json(json!({
+                    "object": "list",
+                    "data": [
+                        {"id": "qwen2.5-coder:7b", "object": "model"},
+                        {"id": "mistral:7b", "object": "model"}
+                    ]
+                }))
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = OpenAiCompatClient::new(format!("http://{addr}"), Some("lan-key".into()));
+    let models = client.list_models().await.expect("list_models ok");
+    assert_eq!(models, vec!["qwen2.5-coder:7b", "mistral:7b"]);
+    assert_eq!(
+        captured_auth.lock().unwrap().as_deref(),
+        Some("Bearer lan-key")
+    );
+}

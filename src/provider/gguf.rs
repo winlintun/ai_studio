@@ -13,6 +13,52 @@ pub enum GgufError {
     Io(#[from] std::io::Error),
     #[error("server not ready within {0:?}")]
     NotReady(Duration),
+    #[error("no llama.cpp server binary found (looked for lu-llama-server, llama-server)")]
+    BinaryNotFound,
+}
+
+/// Auto-detect a llama.cpp server binary on `PATH` (`lu-llama-server` → `llama-server`).
+/// If `explicit` is non-empty, returns it directly.
+pub fn detect_binary(explicit: Option<&str>) -> Option<String> {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    detect_binary_in_dirs(explicit, &dirs)
+}
+
+/// Search `dirs` for `lu-llama-server`, then `llama-server`.
+/// Returns `explicit` verbatim when non-empty.
+pub fn detect_binary_in_dirs(explicit: Option<&str>, dirs: &[PathBuf]) -> Option<String> {
+    if let Some(bin) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(bin.to_string());
+    }
+    for candidate in ["lu-llama-server", "llama-server"] {
+        for dir in dirs {
+            let full = dir.join(candidate);
+            if is_executable(&full) {
+                return Some(full.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+fn is_executable(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Spawns and manages a llama.cpp server process for one GGUF file.

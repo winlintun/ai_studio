@@ -14,29 +14,29 @@ end-to-end from the GUI. This completes the project's original promise —
 right now GGUF + HF exist as tested library code but have no UI.
 
 ### 1. GGUF backend wiring
-- [ ] `Backend::Gguf { model_path, binary, port, extra_args }` in `src/config.rs` (+ TOML round-trip tests)
-- [ ] Auto-detect the llama.cpp server binary: `lu-llama-server` → `llama-server` → explicit path in Settings
-- [ ] Settings UI: `.gguf` file picker → on Apply, spawn `GgufLauncher`, `wait_ready`, then route chat through `OpenAiCompatClient` at `http://127.0.0.1:{port}`
-- [ ] Lifecycle: auto-stop the child process on app exit; "backend running" status line; stop button
-- [ ] Tests: config enum round-trip; launcher arg construction; health-wait against an in-process mock
+- [x] `Backend::Gguf { model_path, binary, port, extra_args }` in `src/config.rs` (+ TOML round-trip tests)
+- [x] Auto-detect the llama.cpp server binary: `lu-llama-server` → `llama-server` → explicit path in Settings
+- [x] Settings UI: `.gguf` file picker → on Apply, spawn `GgufLauncher`, `wait_ready`, then route chat through `OpenAiCompatClient` at `http://127.0.0.1:{port}`
+- [x] Lifecycle: auto-stop the child process on app exit; "backend running" status line; stop button
+- [x] Tests: config enum round-trip; launcher arg construction; health-wait against an in-process mock
 - **Acceptance:** pick a real `.gguf` in Settings → chat works → no orphan `llama-server` process after exit
 
 ### 2. HuggingFace download panel
-- [ ] Settings section: repo id + GGUF filename inputs, "Download" button
-- [ ] Progress events → progress bar in the chat/status area (reuse `mpsc` bridge pattern)
-- [ ] `HF_TOKEN` support (read env var; forward as `Authorization: Bearer` header) + test with mock
-- [ ] Skip (with notice) when `target_path` already exists; "open cache folder" hint
+- [x] Settings section: repo id + GGUF filename inputs, "Download" button
+- [x] Progress events → progress bar in the chat/status area (reuse `mpsc` bridge pattern)
+- [x] `HF_TOKEN` support (read env var; forward as `Authorization: Bearer` header) + test with mock
+- [x] Skip (with notice) when `target_path` already exists; "open cache folder" hint
 - **Acceptance:** download a small public GGUF from HF into the cache, then select it as a GGUF backend via item 1
 
 ### 3. Model picker
-- [ ] `OllamaClient::list_models()` → `GET /api/tags` (TDD against mock server)
-- [ ] `OpenAiCompatClient::list_models()` → `GET /v1/models`
-- [ ] Settings: dropdown populated from the active backend, falls back to free-text when the backend is unreachable
+- [x] `OllamaClient::list_models()` → `GET /api/tags` (TDD against mock server)
+- [x] `OpenAiCompatClient::list_models()` → `GET /v1/models`
+- [x] Settings: dropdown populated from the active backend, falls back to free-text when the backend is unreachable
 - **Acceptance:** with Ollama running, installed models appear and are selectable without typing
 
 ### v0.2 release gate
-- [ ] Full suite green, clippy 0, fmt clean
-- [ ] README + PRD updated; `git commit` (no push)
+- [x] Full suite green, clippy 0, fmt clean
+- [x] README + PRD updated; `git commit` (no push)
 - [ ] Quick manual pass: one chat turn per backend (Ollama, GGUF, LAN peer)
 
 ---

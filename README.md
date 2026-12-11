@@ -73,7 +73,7 @@ capped at 64 KiB (in-code constant) with a `[truncated]` notice.
 ## Development
 
 ```bash
-cargo test        # 91 tests — provider clients, sandbox, agent loop, server, downloader, launcher, config, history
+cargo test        # 98 tests — provider clients, sandbox, agent loop, server, downloader, launcher, config, history
 cargo clippy      # clean
 cargo fmt         # rustfmt
 ```
@@ -90,6 +90,7 @@ HTTP servers (axum) — no network or real model needed.
 - [x] HF GGUF downloader (resume + progress)
 - [x] GGUF launcher (llama.cpp server child process)
 - [x] egui chat GUI with tool-call inspector (history restore, no duplicate persistence)
-- [ ] HF download UI panel + model picker
+- [x] GGUF backend GUI wiring (auto-detect `lu-llama-server`/`llama-server`, auto-stop on exit)
+- [x] HF download UI panel (`HF_TOKEN` auth, progress bar, skip-when-cached) + model picker (`/api/tags`, `/v1/models`)
 - [ ] Token streaming (SSE) in the chat view
 - [ ] macOS/Windows (out of scope for v0.1)

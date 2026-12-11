@@ -53,3 +53,46 @@ fn load_missing_file_returns_defaults() {
     let cfg = AppConfig::load(&path).expect("missing file falls back to defaults");
     assert_eq!(cfg, AppConfig::default());
 }
+
+#[test]
+fn gguf_backend_roundtrip_toml() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    let cfg = AppConfig {
+        model: "qwen2.5-coder-7b.gguf".into(),
+        backend: Backend::Gguf {
+            model_path: "/models/qwen2.5-coder-7b.gguf".into(),
+            binary: Some("/usr/local/bin/lu-llama-server".into()),
+            port: 8099,
+            extra_args: vec!["-c".into(), "4096".into(), "-ngl".into(), "35".into()],
+        },
+        ..AppConfig::default()
+    };
+    cfg.save(&path).expect("save gguf config");
+
+    let loaded = AppConfig::load(&path).expect("load gguf config");
+    assert_eq!(loaded, cfg);
+}
+
+#[test]
+fn gguf_backend_defaults_missing_optional_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[backend]\nkind = \"gguf\"\nmodel_path = \"/models/tiny.gguf\"\n",
+    )
+    .unwrap();
+
+    let loaded = AppConfig::load(&path).expect("load partial gguf config");
+    assert_eq!(
+        loaded.backend,
+        Backend::Gguf {
+            model_path: "/models/tiny.gguf".into(),
+            binary: None,
+            port: 8081,
+            extra_args: Vec::new(),
+        }
+    );
+}

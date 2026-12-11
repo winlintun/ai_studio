@@ -143,4 +143,18 @@ impl LlmProvider for OllamaClient {
             tool_calls: parse_tool_calls(msg),
         })
     }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = format!("{}/api/tags", self.base_url.trim_end_matches('/'));
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        let v: Value = resp.json().await?;
+        let models = v
+            .get("models")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ProviderError::BadResponse("missing `models` array".into()))?;
+        Ok(models
+            .iter()
+            .filter_map(|m| m.get("name").and_then(Value::as_str).map(String::from))
+            .collect())
+    }
 }

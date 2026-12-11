@@ -36,15 +36,22 @@ pub struct HfDownloader {
     pub base_url: String,
     /// Where finished and partial files are stored.
     pub cache_dir: PathBuf,
+    /// Optional HuggingFace bearer token (defaults to `HF_TOKEN` env var).
+    pub token: Option<String>,
     http: reqwest::Client,
 }
 
 impl HfDownloader {
-    /// Real HuggingFace endpoint with the default cache dir.
+    /// Real HuggingFace endpoint with the default cache dir (reads `HF_TOKEN` if set).
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        let token = std::env::var("HF_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         Self {
             base_url: "https://huggingface.co".into(),
             cache_dir: cache_dir.into(),
+            token,
             // Connect timeout only (Round 2 audit 3.5): a total request
             // timeout would kill multi-GB GGUF downloads.
             http: reqwest::Client::builder()
@@ -57,6 +64,14 @@ impl HfDownloader {
     /// Override the endpoint base (tests / mirrors).
     pub fn with_base_url(mut self, base: impl Into<String>) -> Self {
         self.base_url = base.into();
+        self
+    }
+
+    /// Override the bearer token (tests or explicit config).
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         self
     }
 
@@ -117,6 +132,9 @@ impl HfDownloader {
         };
 
         let mut request = self.http.get(&url);
+        if let Some(tok) = &self.token {
+            request = request.bearer_auth(tok);
+        }
         if existing > 0 {
             request = request.header("range", format!("bytes={existing}-"));
         }
@@ -173,6 +191,29 @@ impl HfDownloader {
         }
         let _ = progress.try_send(DownloadProgress { downloaded, total });
         Ok(target)
+    }
+
+    /// Like [`HfDownloader::download`], but skips the network call and returns
+    /// `(target_path, true)` when the target file already exists in the cache.
+    pub async fn download_if_missing(
+        &self,
+        repo: &str,
+        file: &str,
+        progress: tokio::sync::mpsc::Sender<DownloadProgress>,
+    ) -> Result<(PathBuf, bool), HfError> {
+        Self::validate_name(repo)?;
+        Self::validate_name(file)?;
+        let target = self.target_path(repo, file);
+        if tokio::fs::try_exists(&target).await? {
+            let size = tokio::fs::metadata(&target).await?.len();
+            let _ = progress.try_send(DownloadProgress {
+                downloaded: size,
+                total: Some(size),
+            });
+            return Ok((target, true));
+        }
+        let path = self.download(repo, file, progress).await?;
+        Ok((path, false))
     }
 
     /// Path of the in-flight partial file for a target.

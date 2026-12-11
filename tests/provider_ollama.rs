@@ -169,3 +169,27 @@ async fn ollama_fallback_tool_call_ids_are_globally_unique() {
         "fallback ids must be globally unique"
     );
 }
+
+// ---- v0.2: Model picker (GET /api/tags) ------------------------------------
+
+#[tokio::test]
+async fn ollama_list_models_parses_api_tags() {
+    let app = axum::Router::new().route(
+        "/api/tags",
+        axum::routing::get(|| async {
+            axum::Json(json!({
+                "models": [
+                    {"name": "qwen2.5-coder:7b", "size": 1234},
+                    {"name": "llama3.2:3b", "size": 5678}
+                ]
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = OllamaClient::new(format!("http://{addr}"));
+    let models = client.list_models().await.expect("list_models ok");
+    assert_eq!(models, vec!["qwen2.5-coder:7b", "llama3.2:3b"]);
+}

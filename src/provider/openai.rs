@@ -164,4 +164,22 @@ impl LlmProvider for OpenAiCompatClient {
             tool_calls: parse_tool_calls(msg),
         })
     }
+
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        let url = format!("{}/v1/models", self.base_url.trim_end_matches('/'));
+        let mut request = self.http.get(url);
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        let resp = request.send().await?.error_for_status()?;
+        let v: Value = resp.json().await?;
+        let data = v
+            .get("data")
+            .and_then(Value::as_array)
+            .ok_or_else(|| ProviderError::BadResponse("missing `data` array".into()))?;
+        Ok(data
+            .iter()
+            .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+            .collect())
+    }
 }

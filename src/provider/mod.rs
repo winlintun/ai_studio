@@ -137,6 +137,10 @@ pub trait LlmProvider: Send + Sync {
     fn name(&self) -> &str;
     /// Non-streaming chat round-trip.
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError>;
+    /// List available model identifiers from the backend (for GUI model picker).
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Blanket impl so `Arc<dyn LlmProvider>` can be used where a provider is expected.
@@ -147,6 +151,9 @@ impl<T: LlmProvider + ?Sized> LlmProvider for std::sync::Arc<T> {
     }
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
         (**self).chat(req).await
+    }
+    async fn list_models(&self) -> Result<Vec<String>, ProviderError> {
+        (**self).list_models().await
     }
 }
 

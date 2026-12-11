@@ -60,3 +60,52 @@ async fn start_stop_lifecycle_with_stub_binary() {
     launcher.stop().await;
     assert!(!launcher.is_running());
 }
+
+#[test]
+fn detect_binary_prefers_explicit_then_lu_llama_server_then_llama_server() {
+    use ai_studio_agent::provider::gguf::detect_binary_in_dirs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+
+    // Explicit path wins even if dirs are empty.
+    assert_eq!(
+        detect_binary_in_dirs(Some("/opt/custom-llama"), &[dir1.path().to_path_buf()]),
+        Some("/opt/custom-llama".into())
+    );
+    // Empty dirs -> None.
+    assert_eq!(
+        detect_binary_in_dirs(None, &[dir1.path().to_path_buf()]),
+        None
+    );
+
+    // Only llama-server present -> finds llama-server.
+    let llama = dir2.path().join("llama-server");
+    std::fs::write(&llama, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&llama, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        detect_binary_in_dirs(
+            None,
+            &[dir1.path().to_path_buf(), dir2.path().to_path_buf()]
+        ),
+        Some(llama.to_string_lossy().into_owned())
+    );
+
+    // When lu-llama-server is also present, it takes priority over llama-server.
+    let lu_llama = dir1.path().join("lu-llama-server");
+    std::fs::write(&lu_llama, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&lu_llama, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(
+        detect_binary_in_dirs(
+            None,
+            &[dir1.path().to_path_buf(), dir2.path().to_path_buf()]
+        ),
+        Some(lu_llama.to_string_lossy().into_owned())
+    );
+}
