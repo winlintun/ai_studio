@@ -20,6 +20,13 @@ fn xdg_dir(kind: &str) -> PathBuf {
 }
 
 fn main() -> eframe::Result<()> {
+    // --- Terminal CLI (terminal-first mode) -------------------------------
+    // Any argument switches to the CLI; no arguments keeps the desktop GUI.
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if ai_studio_agent::cli::args::is_cli_invocation(&cli_args) {
+        std::process::exit(ai_studio_agent::cli::run(cli_args));
+    }
+
     // --- Config -----------------------------------------------------------
     let cfg_path = AppConfig::file_path(xdg_dir("config"));
     // L-4 (Round 4): surface malformed config errors instead of silently

@@ -17,7 +17,7 @@ A lightweight personal **Linux desktop coding agent** (`Rust` + `egui` + `tokio`
 
 ```bash
 cargo run --release          # launch the desktop app
-cargo test                   # full suite (152 tests) — must be green before any commit
+cargo test                   # full suite (207 tests) — must be green before any commit
 cargo clippy --all-targets   # must be 0 warnings
 cargo fmt                    # run before committing; fmt --check must pass
 ```
@@ -51,6 +51,20 @@ src/
     openai.rs        /v1/chat/completions + /v1/models client (SSE streaming)
     gguf.rs          llama-server child-process launcher (+ wait_until_ready, killpg stop)
     hf.rs            HuggingFace GGUF & single/sharded model.safetensors downloader (resume, HF_TOKEN, path-validated)
+  cli/               v1.1 terminal agent (activated when argv is non-empty)
+    mod.rs           config/profile load, system prompt + pipeline wiring, run() dispatch
+    args.rs          hand-rolled flags/subcommands, env+CLI backend resolution, usage
+    commands.rs      typed slash commands (!shell, /init, /stats, /memory, /git, …) for the REPL
+    term.rs          TTY/raw-mode guard (bracketed paste, CRLF-safe print), width + ANSI helpers
+    ui.rs            Indigo-Obsidian ANSI palette (truecolor + 16-color fallback), tool card labels
+    editor.rs        pure line-editor state + history, fuzzy /command and @file completion, InputView
+    menu.rs          arrow-key permission box (allow once/always, deny, deny with feedback)
+    render.rs        gradient banner, streaming Markdown, tool cards, braille spinner, turn summary
+    repl.rs          qwen-style REPL: abortable run (Esc interrupt), approval menu, slash handlers
+    headless.rs      one-shot run: stdin/-p prompt, NDJSON or plain output, session persist
+    approval.rs      ToolApprovalHook impls (interactive mpsc/oneshot, headless policy)
+    backend.rs       CLI>env>config overrides, GGUF auto-start/reuse/stop lifecycle
+    session.rs       append-only session JSONL (list/resume/export, no overwrite)
   agent/
     runner.rs        agent loop, AgentMode (Ask/Plan/Agent/Goal), live ToolPipeline hook, @file expansion, token budget
     tools.rs         sandboxed file tools (O_NOFOLLOW) + bounded `execute` (process-group kill, policy & sandbox)
@@ -62,7 +76,7 @@ src/
     automation.rs    AutomationStore (automations.json) + Forge parallel worker runner
     canvas.rs        Markdown canvas/slides parser, XSS-escaped static HTML site export, self-hosted web fetch, Linux desktop caps
   server/mod.rs      OpenAI-compatible bridge: auth, model validation, SSE, semaphore, per-IP rate limit
-tests/               integration tests per module — all use in-process mock HTTP servers (152 tests)
+tests/               integration tests per module — in-process mock HTTP servers; cli_e2e spawns the real binary (207 tests)
 ```
 
 ## Security model — do not weaken

@@ -16,6 +16,8 @@ axum = "0.8"
 futures-core = "0.3"
 toml = "0.8"
 eframe = { version = "0.38.0", default-features = false, features = ["default", "glow"] }
+crossterm = "0.29"
+unicode-width = "0.2"
 
 [dev-dependencies]
 tokio-test = "0.4"

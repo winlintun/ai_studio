@@ -78,6 +78,40 @@ pub struct AgentOutcome {
     pub messages: Vec<Message>,
 }
 
+/// Result of asking a [`ToolApprovalHook`] whether one tool call may run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOutcome {
+    pub allowed: bool,
+    /// Human-readable reason shown to the model when the call is denied.
+    pub reason: Option<String>,
+}
+
+impl ApprovalOutcome {
+    pub fn allow() -> Self {
+        Self {
+            allowed: true,
+            reason: None,
+        }
+    }
+
+    pub fn deny(reason: impl Into<String>) -> Self {
+        Self {
+            allowed: false,
+            reason: Some(reason.into()),
+        }
+    }
+}
+
+/// Interactive approval gate consulted before each tool call.
+///
+/// This is the CLI's hook into the agent loop: it can prompt over a channel
+/// while the loop awaits. When no hook is attached the loop keeps its
+/// existing behaviour (tools always run).
+#[async_trait::async_trait]
+pub trait ToolApprovalHook: Send + Sync {
+    async fn approve(&self, tool_name: &str, arguments: &serde_json::Value) -> ApprovalOutcome;
+}
+
 /// Configuration for an independent `/goal` verifier loop (v2.0 M1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalVerifyConfig {
@@ -157,6 +191,8 @@ pub struct Agent<P: LlmProvider> {
     pub mode: AgentMode,
     /// Optional unified middleware tool pipeline (v1.0 — policy, redaction, cap, events).
     pub pipeline: Option<Arc<ToolPipeline>>,
+    /// Optional interactive approval gate consulted before each tool call.
+    pub approval: Option<Arc<dyn ToolApprovalHook>>,
 }
 
 impl<P: LlmProvider> Agent<P> {
@@ -169,7 +205,14 @@ impl<P: LlmProvider> Agent<P> {
             max_context_tokens: 0,
             mode: AgentMode::Agent,
             pipeline: None,
+            approval: None,
         }
+    }
+
+    /// Attach an interactive approval gate (used by the terminal CLI).
+    pub fn with_approval(mut self, approval: Arc<dyn ToolApprovalHook>) -> Self {
+        self.approval = Some(approval);
+        self
     }
 
     /// Attach a live [`ToolPipeline`] so every tool call runs through the
@@ -289,6 +332,21 @@ impl<P: LlmProvider> Agent<P> {
         }
     }
 
+    /// Ask the optional approval hook; returns the denial reason when blocked.
+    async fn approval_denial(&self, tc: &ToolCall) -> Option<String> {
+        let hook = self.approval.as_ref()?;
+        let decision = hook.approve(&tc.name, &tc.arguments).await;
+        if decision.allowed {
+            None
+        } else {
+            Some(
+                decision
+                    .reason
+                    .unwrap_or_else(|| "denied by approval policy".into()),
+            )
+        }
+    }
+
     async fn run_inner(
         &self,
         model: &str,
@@ -388,6 +446,8 @@ impl<P: LlmProvider> Agent<P> {
                         tc.name,
                         self.mode.label()
                     )
+                } else if let Some(denial) = self.approval_denial(tc).await {
+                    format!("[tool error] tool call denied: {denial}")
                 } else if let Some(pipeline) = &self.pipeline {
                     let mut call_ctx = ToolCallContext::new(tc.name.clone(), tc.arguments.clone());
                     let executor = &self.executor;

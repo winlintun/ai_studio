@@ -1,9 +1,9 @@
 //! TDD tests for the agent loop (代理迴圈) using a scripted mock provider.
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use ai_studio_agent::agent::runner::{Agent, AgentError};
+use ai_studio_agent::agent::runner::{Agent, AgentError, ApprovalOutcome, ToolApprovalHook};
 use ai_studio_agent::agent::tools::ToolExecutor;
 use ai_studio_agent::provider::{
     ChatRequest, ChatResponse, LlmProvider, Message, ProviderError, Role, ToolCall,
@@ -98,10 +98,61 @@ async fn agent_completes_two_step_tool_sequence() {
         .any(|m| m.role == Role::Tool && m.content.contains("payload-42")));
 }
 
+/// Denies every tool call regardless of arguments.
+struct DenyAll;
+
+#[async_trait::async_trait]
+impl ToolApprovalHook for DenyAll {
+    async fn approve(&self, _tool_name: &str, _arguments: &serde_json::Value) -> ApprovalOutcome {
+        ApprovalOutcome::deny("user rejected the tool call")
+    }
+}
+
+#[tokio::test]
+async fn agent_denied_tool_is_reported_to_model() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("note.txt"), "payload-42").unwrap();
+
+    let mock = ScriptedMock::new(vec![
+        ChatResponse {
+            content: "reading".into(),
+            tool_calls: vec![tool_call(
+                "call_1",
+                "read_file",
+                json!({"path": "note.txt"}),
+            )],
+        },
+        ChatResponse {
+            content: "I could not read the file".into(),
+            tool_calls: vec![],
+        },
+    ]);
+    let agent = Agent::new(mock, ToolExecutor::new(dir.path())).with_approval(Arc::new(DenyAll));
+
+    let outcome = agent
+        .run("m", &[Message::user("read note.txt")])
+        .await
+        .expect("run completes");
+
+    assert_eq!(outcome.final_text, "I could not read the file");
+    assert!(outcome.steps[0].result.contains("[tool error]"));
+    assert!(outcome.steps[0].result.contains("user rejected"));
+    // The model must see the denial instead of the file contents.
+    let calls = agent.provider.calls.lock().unwrap();
+    let last = calls.last().unwrap();
+    assert!(last
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.content.contains("user rejected")));
+    assert!(!last
+        .messages
+        .iter()
+        .any(|m| m.role == Role::Tool && m.content.contains("payload-42")));
+}
+
 #[tokio::test]
 async fn agent_reports_tool_errors_to_model_instead_of_aborting() {
     let dir = tempfile::tempdir().unwrap();
-
     let mock = ScriptedMock::new(vec![
         ChatResponse {
             content: "trying a bad tool".into(),
