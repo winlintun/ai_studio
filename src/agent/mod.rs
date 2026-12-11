@@ -1,4 +1,5 @@
 pub mod automation;
+pub mod canvas;
 pub mod history;
 pub mod knowledge;
 pub mod runner;

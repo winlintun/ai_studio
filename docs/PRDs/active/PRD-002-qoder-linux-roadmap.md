@@ -42,7 +42,7 @@
 | `security-and-authorization` | Per-tool policy matrix (auto-allow read, confirm write/execute, deny network/secrets) |
 | `automations`, `forge` | Local scheduled automations + parallel multi-worker sub-agent orchestration |
 
-### v0.9 — Local Browser, Linux Computer Use & Output Canvas
+### v0.9 — Local Browser, Linux Computer Use & Output Canvas (DONE)
 | Qoder Reference | Linux `ai-studio-agent` Design |
 |---|---|
 | `browser`, `computer-use` | Optional Linux headless browser (CDP/Playwright) & X11/Wayland automation behind explicit user approval |

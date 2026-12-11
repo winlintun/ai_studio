@@ -8,6 +8,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::agent::automation::{run_forge_parallel, AutomationStore, ForgeTask, ForgeWorkerResult};
+use crate::agent::canvas::{self, CanvasBlock, LinuxDesktopCapabilities, WebPageSnapshot};
 use crate::agent::history;
 use crate::agent::knowledge::{self, KnowledgeCard, SecurityFinding};
 use crate::agent::runner::{
@@ -65,13 +66,14 @@ enum BackendKind {
     Gguf,
 }
 
-/// Which tab is active in the right-hand workbench drawer (v0.6/v0.7/v0.8).
+/// Which tab is active in the right-hand workbench drawer (v0.6–v0.9).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Files,
     Git,
     Knowledge,
     Forge,
+    Canvas,
     Monitor,
     Settings,
 }
@@ -93,6 +95,7 @@ enum WorkspaceUiEvent {
     WikiGenerated(String),
     SecurityScanned(Vec<SecurityFinding>),
     ForgeDone(Vec<ForgeWorkerResult>),
+    WebFetched(Result<WebPageSnapshot, String>),
     ActionResult(String),
 }
 
@@ -218,6 +221,15 @@ pub struct AgentApp {
     forge_running: bool,
     forge_results: Vec<ForgeWorkerResult>,
     available_envs: Vec<ExecutionEnv>,
+
+    // v0.9 Canvas, Slides, Static Site Export, Self-Hosted Web Fetch & Linux Computer Use.
+    canvas_source: String,
+    canvas_slides_mode: bool,
+    canvas_slide_idx: usize,
+    web_url_input: String,
+    web_fetching: bool,
+    web_snapshot: Option<WebPageSnapshot>,
+    desktop_caps: LinuxDesktopCapabilities,
 }
 
 impl AgentApp {
@@ -264,6 +276,7 @@ impl AgentApp {
         let automations_path = data_dir.join("automations.json");
         let automation_store = AutomationStore::load(&automations_path).unwrap_or_default();
         let available_envs = detect_available_envs();
+        let desktop_caps = LinuxDesktopCapabilities::detect();
 
         // Restore history (Round 1 2.2 + Round 2 2.4/3.3 + Round 3 B-10/P-4):
         // tail read (no full-file parse), whole-run boundary, transcript
@@ -353,6 +366,13 @@ impl AgentApp {
             forge_running: false,
             forge_results: Vec::new(),
             available_envs,
+            canvas_source: "# Slide 1: Overview\n- Local-first Linux coding agent\n\n---\n\n# Slide 2: Architecture\n```rust\nfn main() {}\n```\n".into(),
+            canvas_slides_mode: false,
+            canvas_slide_idx: 0,
+            web_url_input: String::new(),
+            web_fetching: false,
+            web_snapshot: None,
+            desktop_caps,
             cfg,
             cfg_path,
             history_path,
@@ -900,6 +920,19 @@ impl AgentApp {
                         )));
                         ws_done = true;
                     }
+                    Ok(WorkspaceUiEvent::WebFetched(res)) => {
+                        self.web_fetching = false;
+                        match res {
+                            Ok(snap) => {
+                                self.web_snapshot = Some(snap);
+                            }
+                            Err(e) => {
+                                self.chat
+                                    .push(ChatLine::Status(format!("Web fetch failed: {e}")));
+                            }
+                        }
+                        ws_done = true;
+                    }
                     Ok(WorkspaceUiEvent::ActionResult(msg)) => {
                         self.chat.push(ChatLine::Status(msg));
                         ws_done = true;
@@ -1002,7 +1035,7 @@ impl AgentApp {
             RightTab::Files => self.refresh_workspace_files(),
             RightTab::Git => self.refresh_git_review(),
             RightTab::Knowledge => self.refresh_knowledge(),
-            RightTab::Forge | RightTab::Monitor | RightTab::Settings => {}
+            RightTab::Forge | RightTab::Canvas | RightTab::Monitor | RightTab::Settings => {}
         }
     }
 
@@ -1395,6 +1428,7 @@ impl AgentApp {
                 for (tab, label) in [
                     (RightTab::Settings, "Settings"),
                     (RightTab::Monitor, "Monitor"),
+                    (RightTab::Canvas, "Canvas"),
                     (RightTab::Forge, "Forge"),
                     (RightTab::Knowledge, "Wiki"),
                     (RightTab::Git, "Git"),
@@ -1570,6 +1604,7 @@ impl AgentApp {
                 RightTab::Git => "Review & commit",
                 RightTab::Knowledge => "Knowledge & security",
                 RightTab::Forge => "Forge & automations",
+                RightTab::Canvas => "Canvas, web & desktop",
                 RightTab::Monitor => "Task monitor",
                 RightTab::Settings => "Settings",
             };
@@ -1592,9 +1627,315 @@ impl AgentApp {
             RightTab::Git => self.git_tab(ui),
             RightTab::Knowledge => self.knowledge_tab(ui),
             RightTab::Forge => self.forge_tab(ui),
+            RightTab::Canvas => self.canvas_tab(ui),
             RightTab::Monitor => self.monitor_tab(ui),
             RightTab::Settings => self.settings_drawer(ui),
         }
+    }
+
+    fn render_canvas_blocks(ui: &mut egui::Ui, blocks: &[CanvasBlock]) {
+        for b in blocks {
+            match b {
+                CanvasBlock::Heading { level, text } => {
+                    let size = match level {
+                        1 => 16.0,
+                        2 => 14.0,
+                        _ => 12.5,
+                    };
+                    ui.label(
+                        egui::RichText::new(text.as_str())
+                            .strong()
+                            .size(size)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                }
+                CanvasBlock::Bullet(text) => {
+                    ui.label(
+                        egui::RichText::new(format!("• {text}"))
+                            .size(12.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                }
+                CanvasBlock::CodeBlock { lang, code } => {
+                    egui::Frame::new()
+                        .fill(theme::BG_TOOL)
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            if !lang.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(lang.as_str())
+                                        .size(10.0)
+                                        .color(theme::TEXT_MUTED),
+                                );
+                            }
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(code.as_str())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+                CanvasBlock::Paragraph(text) => {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text.as_str())
+                                .size(12.0)
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+            ui.add_space(3.0);
+        }
+    }
+
+    fn canvas_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("canvas-scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                // 1. Output Canvas / Slides / Static Site Export
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Output canvas & presentations")
+                            .strong()
+                            .size(13.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Export HTML site").clicked() {
+                            let root = self.cfg.workspace_root.clone();
+                            let md = self.canvas_source.clone();
+                            let (tx, rx) = tokio::sync::mpsc::channel(2);
+                            self.workspace_rx = Some(rx);
+                            self.rt.spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    canvas::save_static_site(&root, "AI Studio Site", &md)
+                                })
+                                .await;
+                                let msg = match res {
+                                    Ok(Ok(path)) => format!("Site exported to {}", path.display()),
+                                    Ok(Err(e)) => format!("Site export failed: {e}"),
+                                    Err(e) => format!("Site export task failed: {e}"),
+                                };
+                                let _ = tx.send(WorkspaceUiEvent::ActionResult(msg)).await;
+                            });
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.canvas_slides_mode, false, "Document");
+                    ui.selectable_value(&mut self.canvas_slides_mode, true, "Slides");
+                });
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Edit Markdown source")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.canvas_source)
+                                .desired_rows(5)
+                                .desired_width(ui.available_width()),
+                        );
+                    });
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(theme::BG_ELEVATED)
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if self.canvas_slides_mode {
+                            let slides = canvas::parse_slides(&self.canvas_source);
+                            if slides.is_empty() {
+                                ui.label("Add slides separated by ---");
+                            } else {
+                                let max_idx = slides.len() - 1;
+                                if self.canvas_slide_idx > max_idx {
+                                    self.canvas_slide_idx = max_idx;
+                                }
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            self.canvas_slide_idx > 0,
+                                            egui::Button::new("Prev").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.canvas_slide_idx -= 1;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Slide {} / {}",
+                                            self.canvas_slide_idx + 1,
+                                            slides.len()
+                                        ))
+                                        .size(11.5)
+                                        .color(theme::TEXT_MUTED),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            self.canvas_slide_idx < max_idx,
+                                            egui::Button::new("Next").small(),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.canvas_slide_idx += 1;
+                                    }
+                                });
+                                ui.separator();
+                                Self::render_canvas_blocks(
+                                    ui,
+                                    &slides[self.canvas_slide_idx].blocks,
+                                );
+                            }
+                        } else {
+                            let blocks = canvas::parse_markdown_blocks(&self.canvas_source);
+                            Self::render_canvas_blocks(ui, &blocks);
+                        }
+                    });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 2. Self-Hosted Web Fetch (Hirara-style, zero API key)
+                ui.label(
+                    egui::RichText::new("Self-hosted web fetch (no API key)")
+                        .strong()
+                        .size(13.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.web_url_input)
+                            .hint_text("https://docs.rs/...")
+                            .desired_width((ui.available_width() - 68.0).max(110.0)),
+                    );
+                    if ui
+                        .add_enabled(
+                            !self.web_fetching && !self.web_url_input.trim().is_empty(),
+                            egui::Button::new(if self.web_fetching { "…" } else { "Fetch" }),
+                        )
+                        .clicked()
+                    {
+                        self.web_fetching = true;
+                        let url = self.web_url_input.trim().to_string();
+                        let cap = self.cfg.max_output_bytes.max(4096);
+                        let (tx, rx) = tokio::sync::mpsc::channel(2);
+                        self.workspace_rx = Some(rx);
+                        self.rt.spawn(async move {
+                            let res = canvas::fetch_webpage_text(&url, cap).await;
+                            let _ = tx.send(WorkspaceUiEvent::WebFetched(res)).await;
+                        });
+                    }
+                });
+                if let Some(snap) = self.web_snapshot.clone() {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_TOOL)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(
+                                        snap.title.as_deref().unwrap_or(&snap.url),
+                                    )
+                                    .strong()
+                                    .size(12.0)
+                                    .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("+ Attach").clicked() {
+                                            let snippet: String =
+                                                snap.text.chars().take(2000).collect();
+                                            if !self.input.is_empty() && !self.input.ends_with('\n')
+                                            {
+                                                self.input.push('\n');
+                                            }
+                                            self.input.push_str(&format!(
+                                                "[Web: {}]\n{}",
+                                                snap.url, snippet
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+                            let preview: String = snap.text.chars().take(260).collect();
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(preview)
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 3. Linux Computer-Use Capabilities (explicit user approval)
+                ui.label(
+                    egui::RichText::new("Linux computer-use (guarded)")
+                        .strong()
+                        .size(13.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Session: {} · grim={} scrot={} xdotool={} ydotool={} chromium={} firefox={}",
+                        self.desktop_caps.session,
+                        self.desktop_caps.has_grim,
+                        self.desktop_caps.has_scrot,
+                        self.desktop_caps.has_xdotool,
+                        self.desktop_caps.has_ydotool,
+                        self.desktop_caps.has_chromium,
+                        self.desktop_caps.has_firefox,
+                    ))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                if ui.button("Capture screenshot (explicit)").clicked() {
+                    let root = self.cfg.workspace_root.clone();
+                    let caps = self.desktop_caps.clone();
+                    let (tx, rx) = tokio::sync::mpsc::channel(2);
+                    self.workspace_rx = Some(rx);
+                    self.rt.spawn(async move {
+                        let msg = tokio::task::spawn_blocking(move || {
+                            let dir = root.join(".ai-studio");
+                            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                            let out = dir.join("screenshot.png");
+                            let (prog, args) = canvas::build_screenshot_command(&caps, &out)?;
+                            let status = std::process::Command::new(&prog)
+                                .args(&args)
+                                .status()
+                                .map_err(|e| format!("{prog} failed: {e}"))?;
+                            if status.success() {
+                                Ok(format!("Screenshot saved to {}", out.display()))
+                            } else {
+                                Err(format!("{prog} exited with {status}"))
+                            }
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(format!("screenshot task failed: {e}")))
+                        .unwrap_or_else(|e| format!("Screenshot error: {e}"));
+                        let _ = tx.send(WorkspaceUiEvent::ActionResult(msg)).await;
+                    });
+                }
+            });
     }
 
     fn forge_tab(&mut self, ui: &mut egui::Ui) {
