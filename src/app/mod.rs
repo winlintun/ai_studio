@@ -8,6 +8,7 @@ use std::sync::Arc;
 use eframe::egui;
 
 use crate::agent::history;
+use crate::agent::knowledge::{self, KnowledgeCard, SecurityFinding};
 use crate::agent::runner::{
     approximate_tokens, expand_file_mentions, trim_to_budget, Agent, AgentEvent, AgentMode,
 };
@@ -62,11 +63,12 @@ enum BackendKind {
     Gguf,
 }
 
-/// Which tab is active in the right-hand workbench drawer (v0.6).
+/// Which tab is active in the right-hand workbench drawer (v0.6/v0.7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightTab {
     Files,
     Git,
+    Knowledge,
     Monitor,
     Settings,
 }
@@ -81,6 +83,12 @@ enum WorkspaceUiEvent {
         review: Result<GitReview, String>,
         snapshots: Vec<String>,
     },
+    KnowledgeLoaded {
+        memory: String,
+        cards: Vec<KnowledgeCard>,
+    },
+    WikiGenerated(String),
+    SecurityScanned(Vec<SecurityFinding>),
     ActionResult(String),
 }
 
@@ -184,6 +192,18 @@ pub struct AgentApp {
     commit_msg: String,
     snapshot_label: String,
     workspace_rx: Option<tokio::sync::mpsc::Receiver<WorkspaceUiEvent>>,
+
+    // v0.7 Knowledge, Repo Wiki, Persistent Memory, Security Scan & Help.
+    project_memory: String,
+    new_memory_note: String,
+    knowledge_cards: Vec<KnowledgeCard>,
+    card_query: String,
+    new_card_title: String,
+    new_card_body: String,
+    import_rel_path: String,
+    repo_wiki_preview: String,
+    security_findings: Option<Vec<SecurityFinding>>,
+    show_help: bool,
 }
 
 impl AgentApp {
@@ -298,6 +318,16 @@ impl AgentApp {
             commit_msg: String::new(),
             snapshot_label: String::new(),
             workspace_rx: None,
+            project_memory: String::new(),
+            new_memory_note: String::new(),
+            knowledge_cards: Vec::new(),
+            card_query: String::new(),
+            new_card_title: String::new(),
+            new_card_body: String::new(),
+            import_rel_path: String::new(),
+            repo_wiki_preview: String::new(),
+            security_findings: None,
+            show_help: false,
             cfg,
             cfg_path,
             history_path,
@@ -407,11 +437,23 @@ impl AgentApp {
         let max_context_tokens = self.cfg.max_context_tokens;
         let run_id = self.run_counter;
         let history_path = self.history_path.clone();
+        let workspace_root_for_mem = self.cfg.workspace_root.clone();
 
         self.streaming_idx = None;
         let handle = self.rt.spawn(async move {
             let expanded_user = expand_file_mentions(&text, &executor).await;
+            let mem = tokio::task::spawn_blocking(move || {
+                knowledge::load_project_memory(&workspace_root_for_mem)
+            })
+            .await
+            .unwrap_or_default();
             let mut messages = prior_messages;
+            if !mem.trim().is_empty() {
+                if let Some(sys) = messages.first_mut() {
+                    sys.content.push_str("\n\nProject Memory:\n");
+                    sys.content.push_str(mem.trim());
+                }
+            }
             messages.push(Message::user(expanded_user));
             let mut agent = Agent::new(provider, executor);
             // Honor the configured step, context, and mode settings.
@@ -805,6 +847,22 @@ impl AgentApp {
                         self.git_snapshots = snapshots;
                         ws_done = true;
                     }
+                    Ok(WorkspaceUiEvent::KnowledgeLoaded { memory, cards }) => {
+                        self.project_memory = memory;
+                        self.knowledge_cards = cards;
+                        ws_done = true;
+                    }
+                    Ok(WorkspaceUiEvent::WikiGenerated(wiki)) => {
+                        self.repo_wiki_preview = wiki;
+                        self.chat.push(ChatLine::Status(
+                            "Repo Wiki generated at .ai-studio/repo-wiki.md".into(),
+                        ));
+                        ws_done = true;
+                    }
+                    Ok(WorkspaceUiEvent::SecurityScanned(findings)) => {
+                        self.security_findings = Some(findings);
+                        ws_done = true;
+                    }
                     Ok(WorkspaceUiEvent::ActionResult(msg)) => {
                         self.chat.push(ChatLine::Status(msg));
                         ws_done = true;
@@ -879,6 +937,24 @@ impl AgentApp {
         });
     }
 
+    fn refresh_knowledge(&mut self) {
+        let root = self.cfg.workspace_root.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        self.workspace_rx = Some(rx);
+        self.rt.spawn(async move {
+            let (memory, cards) = tokio::task::spawn_blocking(move || {
+                let m = knowledge::load_project_memory(&root);
+                let c = knowledge::list_cards(&root).unwrap_or_default();
+                (m, c)
+            })
+            .await
+            .unwrap_or_else(|_| (String::new(), Vec::new()));
+            let _ = tx
+                .send(WorkspaceUiEvent::KnowledgeLoaded { memory, cards })
+                .await;
+        });
+    }
+
     fn toggle_right_tab(&mut self, tab: RightTab) {
         if self.right_drawer == Some(tab) {
             self.right_drawer = None;
@@ -888,6 +964,7 @@ impl AgentApp {
         match tab {
             RightTab::Files => self.refresh_workspace_files(),
             RightTab::Git => self.refresh_git_review(),
+            RightTab::Knowledge => self.refresh_knowledge(),
             RightTab::Monitor | RightTab::Settings => {}
         }
     }
@@ -1260,9 +1337,28 @@ impl AgentApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let help_btn = if self.show_help {
+                    egui::Button::new(
+                        egui::RichText::new("?")
+                            .size(12.5)
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(theme::ACCENT)
+                } else {
+                    egui::Button::new(
+                        egui::RichText::new("?")
+                            .size(12.5)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .fill(theme::BG_ELEVATED)
+                };
+                if ui.add(help_btn).on_hover_text("Help & shortcuts").clicked() {
+                    self.show_help = !self.show_help;
+                }
                 for (tab, label) in [
                     (RightTab::Settings, "Settings"),
                     (RightTab::Monitor, "Monitor"),
+                    (RightTab::Knowledge, "Wiki"),
                     (RightTab::Git, "Git"),
                     (RightTab::Files, "Files"),
                 ] {
@@ -1434,6 +1530,7 @@ impl AgentApp {
             let title = match tab {
                 RightTab::Files => "Workspace files",
                 RightTab::Git => "Review & commit",
+                RightTab::Knowledge => "Knowledge & security",
                 RightTab::Monitor => "Task monitor",
                 RightTab::Settings => "Settings",
             };
@@ -1454,9 +1551,379 @@ impl AgentApp {
         match tab {
             RightTab::Files => self.files_tab(ui),
             RightTab::Git => self.git_tab(ui),
+            RightTab::Knowledge => self.knowledge_tab(ui),
             RightTab::Monitor => self.monitor_tab(ui),
             RightTab::Settings => self.settings_drawer(ui),
         }
+    }
+
+    fn knowledge_tab(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical()
+            .id_salt("knowledge-scroll")
+            .auto_shrink([false; 2])
+            .show(ui, |ui| {
+                // 1. Persistent Project Memory (.ai-studio/memory.md)
+                ui.label(
+                    egui::RichText::new("Project memory (.ai-studio/memory.md)")
+                        .strong()
+                        .size(13.0)
+                        .color(theme::TEXT_PRIMARY),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Secret-redacted notes automatically injected into the system prompt.",
+                    )
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_memory_note)
+                            .hint_text("Remember project convention or fact…")
+                            .desired_width((ui.available_width() - 86.0).max(110.0)),
+                    );
+                    if ui.button("Save note").clicked() && !self.new_memory_note.trim().is_empty() {
+                        let root = self.cfg.workspace_root.clone();
+                        let note = self.new_memory_note.trim().to_string();
+                        self.new_memory_note.clear();
+                        let (tx, rx) = tokio::sync::mpsc::channel(2);
+                        self.workspace_rx = Some(rx);
+                        self.rt.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                knowledge::append_project_memory(&root, &note)?;
+                                let memory = knowledge::load_project_memory(&root);
+                                let cards = knowledge::list_cards(&root).unwrap_or_default();
+                                Ok::<_, std::io::Error>((memory, cards))
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok((memory, cards))) => {
+                                    let _ = tx
+                                        .send(WorkspaceUiEvent::KnowledgeLoaded { memory, cards })
+                                        .await;
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = tx
+                                        .send(WorkspaceUiEvent::ActionResult(format!(
+                                            "Memory save failed: {e}"
+                                        )))
+                                        .await;
+                                }
+                                Err(e) => {
+                                    let _ = tx
+                                        .send(WorkspaceUiEvent::ActionResult(format!(
+                                            "Memory task failed: {e}"
+                                        )))
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                });
+                if !self.project_memory.trim().is_empty() {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_TOOL)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(self.project_memory.as_str())
+                                        .monospace()
+                                        .size(11.5)
+                                        .color(theme::TEXT_PRIMARY),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 2. Repo Wiki (.ai-studio/repo-wiki.md)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Repo Wiki")
+                            .strong()
+                            .size(13.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Generate Repo Wiki").clicked() {
+                            let root = self.cfg.workspace_root.clone();
+                            let (tx, rx) = tokio::sync::mpsc::channel(2);
+                            self.workspace_rx = Some(rx);
+                            self.rt.spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    knowledge::save_repo_wiki(&root).map(|(_, w)| w)
+                                })
+                                .await;
+                                match res {
+                                    Ok(Ok(wiki)) => {
+                                        let _ =
+                                            tx.send(WorkspaceUiEvent::WikiGenerated(wiki)).await;
+                                    }
+                                    Ok(Err(e)) => {
+                                        let _ = tx
+                                            .send(WorkspaceUiEvent::ActionResult(format!(
+                                                "Repo Wiki failed: {e}"
+                                            )))
+                                            .await;
+                                    }
+                                    Err(e) => {
+                                        let _ = tx
+                                            .send(WorkspaceUiEvent::ActionResult(format!(
+                                                "Repo Wiki task failed: {e}"
+                                            )))
+                                            .await;
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+                if !self.repo_wiki_preview.is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("wiki-preview")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(self.repo_wiki_preview.as_str())
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(theme::TEXT_MUTED),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 3. Knowledge Cards & Workspace Import
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Knowledge cards")
+                            .strong()
+                            .size(13.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Refresh").clicked() {
+                            self.refresh_knowledge();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.card_query)
+                        .hint_text("Search cards…")
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.import_rel_path)
+                            .hint_text("Import file e.g. docs/CHARTER.md")
+                            .desired_width((ui.available_width() - 68.0).max(110.0)),
+                    );
+                    if ui.button("Import").clicked() && !self.import_rel_path.trim().is_empty() {
+                        let root = self.cfg.workspace_root.clone();
+                        let rel = self.import_rel_path.trim().to_string();
+                        self.import_rel_path.clear();
+                        let (tx, rx) = tokio::sync::mpsc::channel(2);
+                        self.workspace_rx = Some(rx);
+                        self.rt.spawn(async move {
+                            let res = tokio::task::spawn_blocking(move || {
+                                knowledge::import_markdown_file(&root, &rel)?;
+                                let memory = knowledge::load_project_memory(&root);
+                                let cards = knowledge::list_cards(&root).unwrap_or_default();
+                                Ok::<_, String>((memory, cards))
+                            })
+                            .await;
+                            match res {
+                                Ok(Ok((memory, cards))) => {
+                                    let _ = tx
+                                        .send(WorkspaceUiEvent::KnowledgeLoaded { memory, cards })
+                                        .await;
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = tx
+                                        .send(WorkspaceUiEvent::ActionResult(format!(
+                                            "Import failed: {e}"
+                                        )))
+                                        .await;
+                                }
+                                Err(e) => {
+                                    let _ = tx
+                                        .send(WorkspaceUiEvent::ActionResult(format!(
+                                            "Import task failed: {e}"
+                                        )))
+                                        .await;
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("New card")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_card_title)
+                                .hint_text("Card title")
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(3.0);
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.new_card_body)
+                                .hint_text("Card notes / Markdown…")
+                                .desired_rows(3)
+                                .desired_width(ui.available_width()),
+                        );
+                        ui.add_space(3.0);
+                        if ui.button("Save card").clicked()
+                            && !self.new_card_title.trim().is_empty()
+                        {
+                            let root = self.cfg.workspace_root.clone();
+                            let title = self.new_card_title.trim().to_string();
+                            let body = self.new_card_body.trim().to_string();
+                            self.new_card_title.clear();
+                            self.new_card_body.clear();
+                            let card = KnowledgeCard {
+                                id: title.clone(),
+                                title,
+                                tags: vec!["note".into()],
+                                body,
+                            };
+                            let (tx, rx) = tokio::sync::mpsc::channel(2);
+                            self.workspace_rx = Some(rx);
+                            self.rt.spawn(async move {
+                                let res = tokio::task::spawn_blocking(move || {
+                                    knowledge::save_card(&root, &card)?;
+                                    let memory = knowledge::load_project_memory(&root);
+                                    let cards = knowledge::list_cards(&root).unwrap_or_default();
+                                    Ok::<_, std::io::Error>((memory, cards))
+                                })
+                                .await;
+                                if let Ok(Ok((memory, cards))) = res {
+                                    let _ = tx
+                                        .send(WorkspaceUiEvent::KnowledgeLoaded { memory, cards })
+                                        .await;
+                                }
+                            });
+                        }
+                    });
+
+                let q = self.card_query.trim().to_lowercase();
+                let mut attach_body: Option<String> = None;
+                for card in &self.knowledge_cards {
+                    if !q.is_empty()
+                        && !card.title.to_lowercase().contains(&q)
+                        && !card.body.to_lowercase().contains(&q)
+                        && !card.tags.iter().any(|t| t.to_lowercase().contains(&q))
+                    {
+                        continue;
+                    }
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(theme::BG_ELEVATED)
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(card.title.as_str())
+                                        .strong()
+                                        .size(12.0)
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("+ Attach").clicked() {
+                                            attach_body = Some(format!(
+                                                "[Knowledge: {}]\n{}",
+                                                card.title, card.body
+                                            ));
+                                        }
+                                    },
+                                );
+                            });
+                            let preview: String = card.body.chars().take(120).collect();
+                            ui.label(
+                                egui::RichText::new(preview)
+                                    .size(11.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                }
+                if let Some(snippet) = attach_body {
+                    if !self.input.is_empty() && !self.input.ends_with('\n') {
+                        self.input.push('\n');
+                    }
+                    self.input.push_str(&snippet);
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // 4. Static Code Security Scan (code-security / better-harness)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Code security scan")
+                            .strong()
+                            .size(13.0)
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Run scan").clicked() {
+                            let root = self.cfg.workspace_root.clone();
+                            let (tx, rx) = tokio::sync::mpsc::channel(2);
+                            self.workspace_rx = Some(rx);
+                            self.rt.spawn(async move {
+                                let findings = tokio::task::spawn_blocking(move || {
+                                    knowledge::scan_workspace_security(&root).unwrap_or_default()
+                                })
+                                .await
+                                .unwrap_or_default();
+                                let _ = tx.send(WorkspaceUiEvent::SecurityScanned(findings)).await;
+                            });
+                        }
+                    });
+                });
+                if let Some(findings) = &self.security_findings {
+                    ui.add_space(4.0);
+                    if findings.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No hardcoded secrets or unsafe blocks detected.")
+                                .size(11.5)
+                                .color(theme::SUCCESS),
+                        );
+                    } else {
+                        for f in findings.iter().take(40) {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "⚠ {}:{} — {}",
+                                    f.file, f.line, f.rule
+                                ))
+                                .monospace()
+                                .size(11.0)
+                                .color(theme::DANGER),
+                            );
+                        }
+                    }
+                }
+            });
     }
 
     fn files_tab(&mut self, ui: &mut egui::Ui) {
@@ -2434,6 +2901,46 @@ impl eframe::App for AgentApp {
         egui::CentralPanel::default()
             .frame(canvas_frame)
             .show(ui, |ui| self.chat_view(ui));
+
+        if self.show_help {
+            let mut open = self.show_help;
+            egui::Window::new("Help & shortcuts")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(420.0)
+                .show(ui.ctx(), |ui| {
+                    ui.label(
+                        egui::RichText::new("Modes")
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label("• Ask: read-only Q&A (read_file, list_dir)");
+                    ui.label("• Plan: read-only step-by-step planning before coding");
+                    ui.label("• Agent: autonomous editing & commands in workspace");
+                    ui.label("• Goal: goal-driven implementation + test verification");
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Composer & Context")
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label("• Enter: send message  |  Shift+Enter: new line");
+                    ui.label("• @relative/path: attach workspace file inline");
+                    ui.label("• Compact: trim live context to save tokens (history untouched)");
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Workbench Drawer")
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label("• Files: browse, preview & attach @file");
+                    ui.label("• Git: review diff, local commit (never auto-pushes), snapshots");
+                    ui.label("• Wiki: project memory, Repo Wiki, knowledge cards & security scan");
+                    ui.label("• Monitor: live context token budget & task stats");
+                });
+            self.show_help = open;
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

@@ -26,7 +26,7 @@
 | `task-monitor` | Live monitor drawer for running tasks, active child processes (`llama-server`, `execute`), token budget meter |
 | `app-snapshots` | Git-stash / checkpoint snapshots before risky edits with one-click restore |
 
-### v0.7 — Repo Wiki, Knowledge & Persistent Memory
+### v0.7 — Repo Wiki, Knowledge & Persistent Memory (DONE)
 | Qoder Reference | Linux `ai-studio-agent` Design |
 |---|---|
 | `repo-wiki` | Local Markdown Repo Wiki generator (`docs/wiki/`) summarizing modules & entry points |
