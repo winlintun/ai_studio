@@ -41,19 +41,18 @@ right now GGUF + HF exist as tested library code but have no UI.
 
 ---
 
-## v0.3 — UX & Streaming (proposed)
+## v0.3 — UX & Streaming
 
 ### 4. True token streaming
-- [ ] `LlmProvider::chat_stream` returning an event channel; Ollama NDJSON + OpenAI SSE parsing
-- [ ] Server mode: pass-through streaming instead of the single buffered chunk
-- [ ] GUI: live token rendering in the chat view; step events keep working
-- Largest item in this list — touches the provider trait; do it alone in its own session
+- [x] `LlmProvider::chat_stream` returning an event channel; Ollama NDJSON + OpenAI SSE parsing
+- [x] Server mode: pass-through streaming instead of the single buffered chunk
+- [x] GUI: live token rendering in the chat view; step events keep working
 
 ### 5. GUI basics
-- [ ] Cancel running turn (`AbortHandle` or `CancellationToken`; kill in-flight `execute`)
-- [ ] New Chat button (clears `transcript` + `chat`, keeps history file untouched)
-- [ ] Show tool `arguments` in the 🔧 inspector next to `result`
-- [ ] Multiline input (Enter = send, Shift+Enter = newline)
+- [x] Cancel running turn (`AbortHandle` or `CancellationToken`; kill in-flight `execute`)
+- [x] New Chat button (clears `transcript` + `chat`, keeps history file untouched)
+- [x] Show tool `arguments` in the 🔧 inspector next to `result`
+- [x] Multiline input (Enter = send, Shift+Enter = newline)
 
 ---
 
